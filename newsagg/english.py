@@ -18,7 +18,7 @@ from __future__ import annotations
 
 
 from . import db
-from .ai import complete, parse_json
+from .ai import complete, parse_items, short_id
 from .models import WINDOW_HOURS
 
 TITLE_BATCH = 25       # 标题短，一批 25 条
@@ -70,6 +70,19 @@ def _batches_by_chars(rows: list, text_of, budget: int = TEXT_CHAR_BUDGET):
         yield batch
 
 
+def _batch_log(head: str, ok: int, n: int, unit: str, text: str) -> None:
+    """逐批日志：打**实际落库数**而不是送入数。
+
+    送入数看上去永远正常，整批解析失败时也照样显示「25 条」，
+    丢数据完全看不出来——同 aa8c3e7 在 translate.py 里修的那个问题。
+    """
+    if ok == n:
+        print(f"{head}: {ok} {unit}")
+    else:
+        print(f"{head}: {ok}/{n} {unit} —— {n - ok} {unit}未落库"
+              f"（模型输出 {len(text)} 字符）")
+
+
 # ----------------------------------------------------------------- 1. 译题
 
 def titles(hours: int = WINDOW_HOURS) -> int:
@@ -85,17 +98,22 @@ def titles(hours: int = WINDOW_HOURS) -> int:
         user = f"Translate each line (shortID<tab>Chinese headline) into English:\n{listing}"
         try:
             text = complete("translate", _TITLE_SYSTEM, user,
-                            max_tokens=TITLE_MAX_TOK, temperature=0).text
+                            max_tokens=TITLE_MAX_TOK, temperature=0,
+                            json_out=True).text
         except Exception as e:
             print(f"  [英文译题批 {i // TITLE_BATCH + 1} 失败] {type(e).__name__}: {e}")
             continue
-        for item in (parse_json(text) or {}).get("items", []):
-            full = id_map.get(str(item.get("id", "")))
+        ok = set()
+        for item in parse_items(text):
+            full = id_map.get(short_id(item))      # 容忍整行回显，见 aa8c3e7
             en = (item.get("en") or "").strip()
             if full and en:
                 db.set_title_en(full, en)
-                done += 1
-        print(f"  英文译题批 {i // TITLE_BATCH + 1}: {len(batch)} 条")
+                ok.add(full)
+        done += len(ok)
+        # 打实际落库数而不是送入数，否则整批丢失在日志里完全看不出来
+        _batch_log(f"  英文译题批 {i // TITLE_BATCH + 1}", len(ok), len(batch),
+                   "条", text)
     print(f"  英文译题完成，共 {done} 条。")
     return done
 
@@ -116,17 +134,21 @@ def summaries() -> int:
                 "The heading line (### region|category) is the item's ID.\n\n" + blocks)
         try:
             text = complete("translate", _TEXT_SYSTEM, user,
-                            max_tokens=TEXT_MAX_TOK, temperature=0).text
+                            max_tokens=TEXT_MAX_TOK, temperature=0,
+                            json_out=True).text
         except Exception as e:
             print(f"  [英文纪要批 {n} 失败] {type(e).__name__}: {e}")
             continue
-        for item in (parse_json(text) or {}).get("items", []):
-            row = id_map.get(str(item.get("id", "")))
+        ok = 0
+        for item in parse_items(text):
+            # 这里的 ID 是 region|category，不含制表符，直接 strip 即可
+            row = id_map.get(str(item.get("id", "") or "").strip())
             en = (item.get("en") or "").strip()
             if row is not None and en:
                 db.set_summary_en(row["region"], row["category"], en)
-                done += 1
-        print(f"  英文纪要批 {n}: {len(batch)} 段")
+                ok += 1
+        done += ok
+        _batch_log(f"  英文纪要批 {n}", ok, len(batch), "段", text)
     print(f"  英文纪要完成，共 {done} 段。")
     return done
 
@@ -148,17 +170,20 @@ def events() -> int:
                 "The heading line (### ID) is the item's ID.\n\n" + blocks)
         try:
             text = complete("translate", _EVENT_SYSTEM, user,
-                            max_tokens=TEXT_MAX_TOK, temperature=0).text
+                            max_tokens=TEXT_MAX_TOK, temperature=0,
+                            json_out=True).text
         except Exception as e:
             print(f"  [英文 Top5 批 {n} 失败] {type(e).__name__}: {e}")
             continue
-        for item in (parse_json(text) or {}).get("items", []):
-            row = id_map.get(str(item.get("id", "")))
+        ok = 0
+        for item in parse_items(text):
+            row = id_map.get(short_id(item))
             title_en = (item.get("title") or "").strip()
             if row is not None and title_en:
                 db.set_event_en(row["id"], title_en, (item.get("summary") or "").strip())
-                done += 1
-        print(f"  英文 Top5 批 {n}: {len(batch)} 条")
+                ok += 1
+        done += ok
+        _batch_log(f"  英文 Top5 批 {n}", ok, len(batch), "条", text)
     print(f"  英文 Top5 完成，共 {done} 条。")
     return done
 

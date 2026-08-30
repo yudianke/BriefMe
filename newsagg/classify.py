@@ -9,7 +9,7 @@ from __future__ import annotations
 
 
 from . import db, extract
-from .ai import complete, is_daily_limit, parse_json
+from .ai import complete, dump_bad, is_daily_limit, parse_items, short_id
 from .models import CATEGORIES, FALLBACK_CATEGORY
 
 BATCH = 30        # 第一级每批标题数
@@ -67,7 +67,8 @@ def classify(hours: int = 24) -> int:
         user = (f"可用分类：{cats_str}\n\n"
                 f"每行是「短ID<tab>标题」，为每篇返回分类；判不准的标 uncertain：\n{listing}")
         try:
-            text = complete("classify", _SYSTEM1, user, max_tokens=MAX_TOK, temperature=0).text
+            text = complete("classify", _SYSTEM1, user, max_tokens=MAX_TOK,
+                            temperature=0, json_out=True).text
         except Exception as e:
             # 日额度耗尽时后面每一批都会同样失败，接着循环只是刷屏
             if is_daily_limit(e):
@@ -75,10 +76,10 @@ def classify(hours: int = 24) -> int:
                 break
             print(f"  [分类批 {i//BATCH + 1} 失败] {type(e).__name__}: {e}")
             continue
-        data = parse_json(text) or {}
-        got = {}
-        for a in data.get("assignments", []):
-            got[str(a.get("id", ""))] = a
+        # parse_items：整段 JSON 坏掉时逐条抢救，一条坏数据不该让整批 30 篇
+        # 全部退到二级——那不仅白烧一次额度，还会把二级的批次撑大。
+        items = parse_items(text, "assignments")
+        got = {short_id(a): a for a in items}
         for short, row in id_map.items():
             a = got.get(short) or {}
             cats = [c for c in (a.get("categories") or []) if c in CATEGORIES]
@@ -86,7 +87,15 @@ def classify(hours: int = 24) -> int:
                 uncertain.append(row)          # 交给第二级，不强行分类
             else:
                 total += _save(row["id"], cats[:2])
-        print(f"  [一级] 批 {i//BATCH + 1}: {len(batch)} 篇，累计待补正文 {len(uncertain)}")
+        # 打**实际对上号的篇数**，不是送入数：整批解析失败时打 len(batch)
+        # 看上去一切正常，实际 30 篇全滑到了二级（同 aa8c3e7 在翻译里修的问题）。
+        hit = sum(1 for s in id_map if s in got)
+        head = f"{hit} 篇" if hit == len(batch) else f"{hit}/{len(batch)} 篇"
+        if not items:
+            path = dump_bad("classify1", f"b{i//BATCH + 1}", text)
+            tail = f"，原文见 {path}）" if path else "）"
+            head += f"（JSON 解析失败，模型输出 {len(text)} 字符{tail}"
+        print(f"  [一级] 批 {i//BATCH + 1}: {head}，累计待补正文 {len(uncertain)}")
 
     # ---- 第二级：补正文开头再判 ----
     if uncertain:
@@ -101,23 +110,46 @@ def classify(hours: int = 24) -> int:
             id_map[r["id"][:12]] = r
             parts.append(f"{r['id'][:12]}\t标题：{r['title']}\n\t正文开头：{body or '（暂无）'}")
         user = f"可用分类：{cats_str}\n\n{chr(10).join(parts)}"
+        # answered=模型确实给出了可解析的回答。**兜底分类只在 answered 时才写。**
+        # 这里区分的是「模型看了但判不准」和「我们根本没拿到回答」：
+        # 前者该落 FALLBACK_CATEGORY，后者一旦写进库就等于永久定成「社会」，
+        # 明天也不会再重判——这是全流程里唯一不会自愈的损坏。
+        # 判据必须是 items 整体是否有内容，不能是单篇 got.get(short) 是否命中：
+        # 用后者会让「模型答了但这篇判不准」的文章永远悬空，每轮重复烧额度。
+        answered, text = False, ""
         try:
-            text = complete("classify", _SYSTEM2, user, max_tokens=MAX_TOK, temperature=0).text
-            data = parse_json(text) or {}
-            got = {str(a.get("id", "")): a for a in data.get("assignments", [])}
+            text = complete("classify", _SYSTEM2, user, max_tokens=MAX_TOK,
+                            temperature=0, json_out=True).text
+            items = parse_items(text, "assignments")
+            got = {short_id(a): a for a in items}
+            answered = bool(items)
         except Exception as e:
             # 日额度耗尽：直接跳出，**不要**落到下面的兜底分类。
-            # 下面那段在拿不到结果时会把文章塞进 FALLBACK_CATEGORY，一旦写进库
-            # 就等于永久定成「社会」，明天也不会再重判了。留着不分类，下一轮能正常判。
             if is_daily_limit(e):
                 print(f"  二级分类因当日额度耗尽中止，剩余 {len(uncertain) - i} 篇留待明日重判。")
                 break
             print(f"  [二级批 {i//BATCH2 + 1} 失败] {type(e).__name__}: {e}")
             got = {}
+        done_n = 0
         for short, row in id_map.items():
             cats = [c for c in ((got.get(short) or {}).get("categories") or []) if c in CATEGORIES]
-            total += _save(row["id"], cats[:2] or [FALLBACK_CATEGORY])
-        print(f"  [二级] 批 {i//BATCH2 + 1}: {len(batch)} 篇")
+            if cats:
+                total += _save(row["id"], cats[:2])
+                done_n += 1
+            elif answered:
+                total += _save(row["id"], [FALLBACK_CATEGORY])   # 判不准 -> 兜底
+                done_n += 1
+            # else: 没拿到回答，**不写库**，留给下一轮重判
+        if done_n == len(batch):
+            print(f"  [二级] 批 {i//BATCH2 + 1}: {len(batch)} 篇")
+        else:
+            path = dump_bad("classify2", f"b{i//BATCH2 + 1}", text) if text else None
+            why = (f"JSON 解析失败（模型输出 {len(text)} 字符）" if text
+                   else "调用失败")
+            if path:
+                why += f"，原文见 {path}"
+            print(f"  [二级] 批 {i//BATCH2 + 1}: {done_n}/{len(batch)} 篇 —— "
+                  f"{len(batch) - done_n} 篇留待下轮重判：{why}")
 
     print(f"分类完成，共写入 {total} 条(篇×类)标签。")
     return total

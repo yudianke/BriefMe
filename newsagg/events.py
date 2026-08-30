@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 
 from . import db
-from .ai import complete, parse_json
+from .ai import complete, dump_bad, parse_items
 from .models import REGIONS, WINDOW_HOURS
 
 CANDIDATES = 90   # 送给模型的候选文章数（窗口内最新的）
@@ -82,34 +82,34 @@ def build(region: str, hours: int = WINDOW_HOURS) -> int:
     # 会让 8000 的余量直接掉到 3900），常规调用给大了等于自找限流。
     # 国际区的候选带中文译题，输入约是国内的两倍，输出也更长：实测 completion
     # 常年在 1278/1600 一线，推理稍多就把 JSON 截断在半路，于是 Top5 整个消失。
-    data, text = None, ""
+    evs, text = [], ""
     for budget in (MAX_TOK, MAX_TOK_RETRY):
         try:
-            text = complete("events", _SYSTEM, user,
-                            max_tokens=budget, temperature=0.2).text
+            text = complete("events", _SYSTEM, user, max_tokens=budget,
+                            temperature=0.2, json_out=True).text
         except Exception as e:
             print(f"  [Top5 {REGIONS[region]} 失败] {type(e).__name__}: {e}")
             return 0
-        data = parse_json(text)
-        if data and data.get("events"):
+        evs = parse_items(text, "events")
+        if evs:
             break
         if budget != MAX_TOK_RETRY:
             print(f"  [Top5 {REGIONS[region]}] 输出不完整（{len(text)} 字符），"
                   f"用 {MAX_TOK_RETRY} token 预算重试…")
 
-    if not data or not data.get("events"):
+    if not evs:
         # 别静默返回 0：过去这种情况只会打印「Top0 事件已生成」，
         # 看不出是模型没返回、JSON 坏了、还是 ID 全对不上。
-        print(f"  [Top5 {REGIONS[region]} 无结果] "
-              f"{'JSON 解析失败' if data is None else 'events 字段为空'}"
-              f"，模型输出 {len(text)} 字符：{text[:160]!r}")
+        path = dump_bad("events", region, text)
+        print(f"  [Top5 {REGIONS[region]} 无结果]，模型输出 {len(text)} 字符"
+              f"{('，原文见 ' + path) if path else ''}：{text[:160]!r}")
         return 0
 
     src_of = {r["id"]: r["source_name"] for r in rows}
     events = []
     used: set[str] = set()
     dropped = {"无标题": 0, "ID对不上": 0}
-    for model_rank, e in enumerate(data.get("events", [])[:TOP_N]):
+    for model_rank, e in enumerate(evs[:TOP_N]):
         title = (e.get("title") or "").strip()
         summary = (e.get("summary") or "").strip()
         raw_ids = e.get("ids") or []
@@ -141,7 +141,7 @@ def build(region: str, hours: int = WINDOW_HOURS) -> int:
         # 模型给了 events 但一条都没留下——说明它编了不存在的短ID，或全无标题。
         # 旧库里上一次的结果保持不动，页面不会因此变空。
         why = "、".join(f"{k} {v} 条" for k, v in dropped.items() if v)
-        print(f"  [Top5 {REGIONS[region]} 无有效事件] 模型返回 {len(data.get('events', []))} 条，"
+        print(f"  [Top5 {REGIONS[region]} 无有效事件] 模型返回 {len(evs)} 条，"
               f"全部被丢弃（{why or '原因不明'}）。保留上一次的结果。")
     return len(events)
 

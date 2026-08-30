@@ -42,6 +42,14 @@ class Provider:
     # 直接放弃剩下的批次）。两种都实测踩过，见 _DAILY_RE 的注释。
     # None 表示沿用默认的 Groq 模式（_DAILY_RE）。
     daily_re: object = None
+    # True = 该后端支持 response_format={"type":"json_object"}（OpenAI 兼容的
+    # JSON 模式），由 API 层保证回复是合法 JSON，而不是靠提示词自律。
+    # 为什么需要：提示词写了「严格只输出 JSON」也只是约定。实测 temperature=0
+    # 下仍有约 7.5% 的批次输出**长度完整、语法却坏掉**的 JSON（1344/1424/2027
+    # 字符，而完整回复本就是 1264-2157 字符，预算还剩四成，根本不是截断），
+    # 一条坏数据让整批 25 条全部作废。
+    # 按后端分：不支持的家收到这个参数直接 400，所以默认关，验证一家开一家。
+    json_mode: bool = False
 
 
 # 业务角色（各 provider 可为不同角色配不同模型；缺失则回退 "default"）
@@ -126,6 +134,7 @@ PROVIDERS: dict[str, Provider] = {
         # 同样出现，认了会把瞬时限流当成当日耗尽而放弃整轮（_MINUTE_RE 虽已兜底，
         # 但模式本身也不该依赖兜底）。漏判的代价只是多重试几次，方向是安全的。
         daily_re=re.compile(r"PerDay|per day", re.I),
+        json_mode=True,
     ),
     "grok": Provider(     # xAI
         name="grok",
@@ -155,6 +164,11 @@ class Result:
     provider: str
     model: str
     usage: object = None  # openai 的 usage 对象（prompt_tokens/completion_tokens/total_tokens）
+    # 为什么要带出来：过去只拿 text，「输出被 max_tokens 截断」和「模型把话说完
+    # 了但 JSON 语法坏了」在日志里长得一模一样，只能靠猜。有了它，一眼能分。
+    # OpenAI 兼容接口叫 finish_reason（截断是 "length"），Anthropic 叫
+    # stop_reason（截断是 "max_tokens"），这里统一成一个字段。
+    finish_reason: str | None = None
 
 
 def load_env() -> None:
@@ -208,9 +222,13 @@ def _client(p: Provider):
                   default_headers=headers, http_client=http_client)
 
 
+# 已确认不支持 response_format 的模型（被 400 拒过一次就记下来，不再重复试）。
+_NO_JSON_MODE: set[str] = set()
+
+
 def _call(client, p: Provider, role: str, system: str, user: str,
-          max_tokens: int, temperature: float):
-    """按 provider 的 SDK 类型发一次请求，统一返回 (文本, usage)。"""
+          max_tokens: int, temperature: float, json_out: bool = False):
+    """按 provider 的 SDK 类型发一次请求，统一返回 (文本, usage, finish_reason)。"""
     model = model_for(p, role)
     if p.sdk == "anthropic":
         # Anthropic 把 system 放顶层参数，不放进 messages
@@ -218,16 +236,39 @@ def _call(client, p: Provider, role: str, system: str, user: str,
             model=model, max_tokens=max_tokens, temperature=temperature,
             system=system, messages=[{"role": "user", "content": user}])
         text = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
-        return text, getattr(r, "usage", None)
+        # Anthropic 没有 response_format，json_out 对它只能是提示词约束
+        return text, getattr(r, "usage", None), getattr(r, "stop_reason", None)
+    kw = {}
+    if json_out and p.json_mode and model not in _NO_JSON_MODE:
+        kw["response_format"] = {"type": "json_object"}
     # extra_body 按模型取：同一 provider 下不同模型支持的参数不同（见 Provider.extra）
     raw = client.chat.completions.with_raw_response.create(
         model=model, max_tokens=max_tokens, temperature=temperature,
         messages=[{"role": "system", "content": system},
                   {"role": "user", "content": user}],
-        extra_body=p.extra.get(model) or None)
+        extra_body=p.extra.get(model) or None, **kw)
     _note_headers(model, raw.headers)   # 记录该模型余量，供下次调用前动态节流
     r = raw.parse()
-    return (r.choices[0].message.content or ""), getattr(r, "usage", None)
+    ch = r.choices[0]
+    return ((ch.message.content or ""), getattr(r, "usage", None),
+            getattr(ch, "finish_reason", None))
+
+
+
+def _drop_json_mode(e: Exception, model: str) -> bool:
+    """判断这次失败是不是「后端不认 response_format」，是就记下并让调用方去参重试。
+
+    只认最窄的一种：HTTP 400 且报错文案里点名了 response_format。
+    其它 400（提示词过长、参数越界等）必须照常抛出——把它们也吞掉重试，
+    等于把一个明确的错误变成一次无声的降级，问题会推迟到更难查的地方冒出来。
+    """
+    if model in _NO_JSON_MODE:
+        return False
+    if getattr(e, "status_code", None) != 400 or "response_format" not in str(e):
+        return False
+    _NO_JSON_MODE.add(model)
+    print(f"  [JSON 模式] {model} 不支持 response_format，改回提示词约束。")
+    return True
 
 
 # ---------------- 动态节流 ----------------
@@ -461,8 +502,14 @@ def model_for(p: Provider, role: str) -> str:
 
 
 def complete(role: str, system: str, user: str, max_tokens: int = 1024,
-             temperature: float = 0.3) -> Result:
-    """按 provider 顺序尝试，返回第一个成功的结果；全失败则抛最后一个异常。"""
+             temperature: float = 0.3, json_out: bool = False) -> Result:
+    """按 provider 顺序尝试，返回第一个成功的结果；全失败则抛最后一个异常。
+
+    json_out=True 表示「这次要的是 JSON」，支持 JSON 模式的后端会带上
+    response_format 让 API 层保证语法合法。做成**显式形参**而不是按 role 猜：
+    summarize 用的也是 complete，但它要的是纯文本条目（「· 」开头），
+    按 role 猜迟早会把它误当成 JSON 调用。
+    """
     provs = available_providers()
     if not provs:
         raise RuntimeError(
@@ -478,14 +525,19 @@ def complete(role: str, system: str, user: str, max_tokens: int = 1024,
             try:
                 mdl = model_for(p, role)
                 pace(mdl)   # 余量不足时等到配额重置，够就立即发
-                text, usage = _call(client, p, role, system, user,
-                                    max_tokens, temperature)
+                text, usage, fin = _call(client, p, role, system, user,
+                                         max_tokens, temperature, json_out)
                 tok = _total_tokens(usage)
                 if tok:
                     _LAST_USAGE[mdl] = tok
                     _record_usage(mdl, tok)
-                return Result(text=text, provider=name, model=mdl, usage=usage)
+                return Result(text=text, provider=name, model=mdl, usage=usage,
+                              finish_reason=fin)
             except Exception as e:
+                # 后端不认 response_format：去掉这个参数原地重试一次。
+                # 放在最前面判断，否则会掉进下面的兜底分支被当成硬失败换 provider。
+                if json_out and _drop_json_mode(e, model_for(p, role)):
+                    continue
                 # 当日额度耗尽：等下去也不会恢复，直接换 provider 或放弃，
                 # 让已完成的部分照常渲染，而不是把用户晾在那儿等半小时。
                 if _is_rate_limit(e) and _is_daily_limit(e, name):
@@ -529,24 +581,211 @@ def _loads(s: str):
         return json.loads(s, strict=False)
 
 
+def _scan(t: str):
+    """扫一遍 JSON 文本，返回 (未闭合的左括号栈, 最后一个右括号的下标)。
+
+    必须跟踪「是否在字符串内」并处理反斜杠转义：标题里出现的花括号、方括号
+    如果被当成结构括号计入栈，补括号只会补出更坏的东西。
+    """
+    stack, last_close, in_str, esc = [], -1, False, False
+    for i, c in enumerate(t):
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            stack.append(c)
+        elif c in "]}":
+            if not stack:
+                return stack, last_close     # 括号本身就是坏的，交给上层放弃
+            stack.pop()
+            last_close = i
+    return stack, last_close
+
+
+def _close_brackets(t: str) -> str | None:
+    """给截断在半路的 JSON 补齐右括号；补不了返回 None。
+
+    为什么原来的「取最外层 {…} 切片」救不了截断：对
+    {"items":[{..},{..},{"id":"ab 这种输入，rfind("}") 落在最后一个完整元素上，
+    切出来是 {"items":[{..},{..}} —— 数组仍然没闭合，照样解析失败。
+    正确做法是先砍到最后一个完整元素，再按剩余的栈把括号补齐。
+    """
+    stack, last_close = _scan(t)
+    if not stack or last_close < 0:
+        return None                          # 没截断，或一个完整元素都没有
+    head = t[:last_close + 1]
+    stack2, _ = _scan(head)
+    if not stack2:
+        return None
+    head = head.rstrip().rstrip(",")
+    return head + "".join("}" if c == "{" else "]" for c in reversed(stack2))
+
+
+def _candidates(t: str):
+    """依次产出「可能是合法 JSON」的候选串，从最保守到最激进。"""
+    yield t
+    # 前后带解说文字时，取最外层的一对括号
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        i, j = t.find(open_c), t.rfind(close_c)
+        if 0 <= i < j:
+            yield t[i:j + 1]
+    # 尾随逗号：{"a":1,} / [1,2,]
+    yield re.sub(r",\s*([}\]])", r"", t)
+    # 截断在半路
+    fixed = _close_brackets(t)
+    if fixed:
+        yield fixed
+
+
 def parse_json(text: str):
     """从可能带 ```json 围栏或多余文字的回复里抽出 JSON 对象/数组。"""
     if not text:
         return None
     t = text.strip()
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.IGNORECASE).strip()
-    try:
-        return _loads(t)
-    except json.JSONDecodeError:
-        pass
-    for open_c, close_c in (("{", "}"), ("[", "]")):
-        i, j = t.find(open_c), t.rfind(close_c)
-        if 0 <= i < j:
-            try:
-                return _loads(t[i:j + 1])
-            except json.JSONDecodeError:
-                continue
+    for cand in _candidates(t):
+        try:
+            return _loads(cand)
+        except json.JSONDecodeError:
+            continue
     return None
+
+
+def parse_items(text: str, key: str = "items") -> list:
+    r"""列表型载荷的容错解析：**一条坏数据只该丢一条，不该丢整批**。
+
+    parse_json 能整段走通就用它的结果。整段坏掉时（模型偶尔在某一条里漏转义
+    引号、多写一个逗号，或把输出截断在半路）退化成逐个对象扫描：本项目送给
+    模型的载荷全是**扁平**对象——{"id":..,"zh":..}、{"id":..,"categories":[..]}、
+    {"title":..,"summary":..,"ids":[..]}——内部不含嵌套花括号，所以
+    \{[^{}]*\} 足以把每条独立切出来分别解析，坏的那条自己失败即可。
+    实测「25 条全灭」的批次可以救回 22-24 条。
+
+    前提提醒：一旦往载荷里加了嵌套对象，这个正则就不再成立，
+    需要换成带括号配对的扫描（_scan 已经有现成的逻辑）。
+    """
+    return parse_items_detail(text, key)[0]
+
+
+def parse_items_detail(text: str, key: str = "items") -> tuple[list, str]:
+    """同 parse_items，但一并返回解析方式，供调用方如实归因。
+
+    方式取值：
+      "json"    整段 JSON 解析成功，条数就是模型给的条数；
+      "salvage" 整段坏掉、靠逐条扫描抢救出来的，缺的那几条是**被解析吃掉的**；
+      "none"    什么都没救出来。
+    区分前两者很有必要：都表现为「条数比送入的少」，但一个是模型少答了，
+    一个是我们没解析出来，处理方向完全不同，日志混作一谈就查不下去了。
+    """
+    data = parse_json(text)
+    if isinstance(data, dict):
+        got = data.get(key)
+        if isinstance(got, list) and got:
+            return got, "json"
+    elif isinstance(data, list) and data:
+        return data, "json"
+    if not text:
+        return [], "none"
+    out = []
+    for m in re.finditer(r"\{[^{}]*\}", text):
+        try:
+            obj = _loads(m.group(0))
+        except json.JSONDecodeError:
+            continue                          # 坏的只丢这一条
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out, ("salvage" if out else "none")
+
+
+def short_id(item, key: str = "id") -> str:
+    """从一条 item 里取短ID，容忍模型把整行「短ID<tab>标题」回显进 id 字段。
+
+    见 aa8c3e7：取第一个制表符之前的部分就能还原出短ID，不必丢掉这一条。
+    """
+    return str((item or {}).get(key, "") or "").split("	", 1)[0].strip()
+
+
+def map_items(items: list, id_map: dict, value_key: str = "zh"):
+    """把模型条目映射回真实 ID，返回 (可用的 [(真实ID, 值)], ID对不上数, 值为空数)。
+
+    写库由调用方自己做（各模块的目标表不同），这里只负责映射和计数。
+    抽出来是因为 translate 和 paperai 的归因逻辑完全一样，各写一份就会出现
+    一边修了、另一边还在打「模型只返回 25 条」这种自相矛盾日志的情况。
+    """
+    pairs, unmapped, empty = [], 0, 0
+    for item in items:
+        full = id_map.get(short_id(item))
+        val = (item.get(value_key) or "").strip()
+        if not full:
+            unmapped += 1
+        elif not val:
+            empty += 1
+        else:
+            pairs.append((full, val))
+    return pairs, unmapped, empty
+
+
+def explain_shortfall(n_batch: int, ok: int, items: list, text: str, fin=None,
+                      unmapped: int = 0, empty: int = 0, dup: int = 0,
+                      mode: str = "json") -> str:
+    """如实说清楚为什么没能全部落库。
+
+    过去只分「解析失败」和「模型只返回 N 条」两种，于是出现过
+    「24/25 条 —— 1 条未落库：模型只返回 25 条」这种自相矛盾的日志：
+    模型确实返回了 25 条，真正的原因是其中一条 ID 对不上或译文为空。
+    """
+    if not items:
+        tail = f"，finish_reason={fin}" if fin else ""
+        return f"JSON 解析失败（模型输出 {len(text)} 字符{tail}）"
+    parts = []
+    if len(items) < n_batch:
+        # 「模型少答了」和「JSON 坏了只抢救回这些」必须分开说，否则查不下去
+        parts.append(f"JSON 局部损坏，只抢救回 {len(items)} 条"
+                     if mode == "salvage" else f"模型只返回 {len(items)} 条")
+    if unmapped:
+        parts.append(f"{unmapped} 条 ID 对不上")
+    if empty:
+        parts.append(f"{empty} 条译文为空")
+    if dup:
+        parts.append(f"{dup} 条 ID 重复")
+    return "；".join(parts) or f"模型返回 {len(items)} 条但只落库 {ok} 条"
+
+
+# 解析失败的原始输出落盘处；data/ 已在 .gitignore 里。
+_BAD_DIR = Path(__file__).resolve().parent.parent / "data" / "badjson"
+_BAD_KEEP = 50
+
+
+def dump_bad(role: str, tag: str, text: str) -> str | None:
+    """把解析失败的原始输出写到 data/badjson/，返回路径；失败返回 None。
+
+    过去日志里只有一个字符数，等发现丢数据时原始输出早没了，「被截断」和
+    「语法坏了」根本分不出来，只能靠反推。几 KB 的落盘换来下次一眼看清。
+    整体吞异常：debug 辅助绝不能反过来把主流程搞挂。
+    """
+    try:
+        _BAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{role}-{tag}")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        f = _BAD_DIR / f"{safe}-{stamp}.txt"
+        n = 2
+        while f.exists():                     # 同一秒内重试会撞名
+            f = _BAD_DIR / f"{safe}-{stamp}-{n}.txt"
+            n += 1
+        f.write_text(text or "", encoding="utf-8")
+        olds = sorted(_BAD_DIR.glob("*.txt"), key=lambda q: q.stat().st_mtime)
+        for q in olds[:-_BAD_KEEP]:
+            q.unlink()
+        return str(f)
+    except Exception:
+        return None
 
 
 def quota_report() -> None:

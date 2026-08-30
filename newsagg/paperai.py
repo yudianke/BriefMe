@@ -7,12 +7,15 @@ translate.py / classify.py / events.py / summarize.py 只查 articles，
 from __future__ import annotations
 
 from . import db
-from .ai import complete, is_daily_limit, parse_json
+from .ai import (complete, dump_bad, explain_shortfall, is_daily_limit,
+                 map_items, parse_items, parse_items_detail)
 
 # ---------- 标题翻译 ----------
 
 BATCH = 25
-MAX_TOK = 2000
+# 同 translate.MAX_TOK 的理由（JSON 模式下输出是缩进的，约 1.7 倍字符）。
+# 论文标题比新闻标题长得多，中文译名也更长，余量要比新闻那边再宽一些。
+MAX_TOK = 2800
 
 # 每轮最多翻译多少篇。这个节流是必需的：首次抓完有约一千篇待译，
 # 一次翻完要 40 多次请求、约 6 万 token，会把 Groq 免费档每天 20 万的额度
@@ -48,7 +51,7 @@ def translate_papers(limit: int | None = TRANSLATE_PER_RUN) -> int:
         user = f"把下面每行「短ID<tab>英文论文标题」翻译为中文：\n{listing}"
         try:
             text = complete("translate", _T_SYSTEM, user,
-                            max_tokens=MAX_TOK, temperature=0).text
+                            max_tokens=MAX_TOK, temperature=0, json_out=True).text
         except Exception as e:
             # 日额度耗尽时后面每一批都会同样失败，接着循环只是刷屏
             if is_daily_limit(e):
@@ -56,12 +59,23 @@ def translate_papers(limit: int | None = TRANSLATE_PER_RUN) -> int:
                 break
             print(f"    [论文翻译批 {i // BATCH + 1} 失败] {type(e).__name__}: {e}")
             continue
-        for item in (parse_json(text) or {}).get("items", []):
-            full = id_map.get(str(item.get("id", "")))
-            zh = (item.get("zh") or "").strip()
-            if full and zh:
-                db.set_paper_title_zh(full, zh)
-                done += 1
+        items, mode = parse_items_detail(text)
+        pairs, unmapped, empty = map_items(items, id_map, "zh")   # 容忍整行回显
+        ok = set()
+        for full, zh in pairs:
+            db.set_paper_title_zh(full, zh)
+            ok.add(full)
+        done += len(ok)
+        # 过去这里逐批完全没有日志，整批丢失只体现为总数偏少，查不出在哪批。
+        # 归因用与 translate 完全相同的实现，避免一边修了另一边还在打错。
+        if len(ok) < len(batch):
+            path = dump_bad("paper", f"b{i // BATCH + 1}", text) if not items else None
+            why = explain_shortfall(len(batch), len(ok), items, text, None,
+                                    unmapped, empty, len(pairs) - len(ok), mode)
+            if path:
+                why += f"，原文见 {path}"
+            print(f"    [论文翻译批 {i // BATCH + 1}] {len(ok)}/{len(batch)} 条"
+                  f" —— {len(batch) - len(ok)} 条未落库：{why}")
     left = db.papers_untranslated_count()
     if left:
         # 让积压可见：否则用户只会看到「翻译了 300 条」，不知道还差多少轮
@@ -131,13 +145,18 @@ def pick(pool: str, force: bool = False) -> int:
             + _candidate_block(rows)
             + "\n\n请选出 5 篇并给出推荐理由。")
     try:
-        text = complete("summarize", _P_SYSTEM, user,
-                        max_tokens=PICK_MAX_TOK, temperature=0.2).text
+        text = complete("summarize", _P_SYSTEM, user, max_tokens=PICK_MAX_TOK,
+                        temperature=0.2, json_out=True).text
     except Exception as e:
         print(f"  [{label} 精选失败] {type(e).__name__}: {e}")
         return 0
 
-    raw = (parse_json(text) or {}).get("picks") or []
+    raw = parse_items(text, "picks")
+    if not raw:
+        path = dump_bad("pick", label, text)
+        print(f"  [{label} 精选无结果]，模型输出 {len(text)} 字符"
+              f"{('，原文见 ' + path) if path else ''}")
+        return 0
     picks, bad = [], []
     for p in raw:
         sid = str(p.get("id", "")).strip()
