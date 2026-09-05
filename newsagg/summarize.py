@@ -33,6 +33,7 @@ _SYSTEM = (
 
 
 def summarize(hours: int = WINDOW_HOURS, force: bool = False) -> int:
+    db.init()  # 先迁移分类时间，再记录本轮素材的时间界限。
     today = db.today_key()
     now_iso = db.utc_now()
     made = 0
@@ -54,8 +55,9 @@ def summarize(hours: int = WINDOW_HOURS, force: bool = False) -> int:
             user = (f"主题：{cat}（{REGIONS[region]}）\n"
                     f"过去 {hours} 小时各媒体报道：\n{listing}")
             try:
-                text = complete("summarize", _SYSTEM, user,
-                                max_tokens=900, temperature=0.2).text.strip()
+                result = complete("summarize", _SYSTEM, user,
+                                  max_tokens=900, temperature=0.2)
+                text = result.text.strip()
             except Exception as e:
                 # 日额度耗尽：剩下十几个分类会以同样理由逐个失败，
                 # 继续循环只是刷屏（实测一次跑连撞 12 次）。直接收工，已写的照常渲染。
@@ -63,6 +65,10 @@ def summarize(hours: int = WINDOW_HOURS, force: bool = False) -> int:
                     print(f"  汇总因当日额度耗尽中止，本次已生成 {made} 段，明日续。")
                     return made
                 print(f"  [汇总 {REGIONS[region]}·{cat} 失败] {type(e).__name__}: {e}")
+                continue
+            if not text or result.finish_reason in {"length", "max_tokens"}:
+                why = "输出为空" if not text else f"输出被截断（{result.finish_reason}）"
+                print(f"  [汇总 {REGIONS[region]}·{cat} 未更新] {why}，保留上一次的纪要。")
                 continue
             with db.connect() as conn:
                 conn.execute(

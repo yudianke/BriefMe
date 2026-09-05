@@ -40,17 +40,19 @@ def _unclassified(hours: int = 24) -> list:
 
 def _save(article_id: str, cats: list[str]) -> int:
     n = 0
+    now = db.utc_now()
     with db.connect() as conn:
         for c in cats:
             if c in CATEGORIES:
                 conn.execute(
-                    "INSERT OR IGNORE INTO article_categories(article_id,category) VALUES(?,?)",
-                    (article_id, c))
+                    "INSERT OR IGNORE INTO article_categories(article_id,category,classified_at) VALUES(?,?,?)",
+                    (article_id, c, now))
                 n += 1
     return n
 
 
 def classify(hours: int = 24) -> int:
+    db.init()
     rows = _unclassified(hours)
     if not rows:
         print("没有待分类的文章。")
@@ -110,19 +112,15 @@ def classify(hours: int = 24) -> int:
             id_map[r["id"][:12]] = r
             parts.append(f"{r['id'][:12]}\t标题：{r['title']}\n\t正文开头：{body or '（暂无）'}")
         user = f"可用分类：{cats_str}\n\n{chr(10).join(parts)}"
-        # answered=模型确实给出了可解析的回答。**兜底分类只在 answered 时才写。**
-        # 这里区分的是「模型看了但判不准」和「我们根本没拿到回答」：
-        # 前者该落 FALLBACK_CATEGORY，后者一旦写进库就等于永久定成「社会」，
-        # 明天也不会再重判——这是全流程里唯一不会自愈的损坏。
-        # 判据必须是 items 整体是否有内容，不能是单篇 got.get(short) 是否命中：
-        # 用后者会让「模型答了但这篇判不准」的文章永远悬空，每轮重复烧额度。
-        answered, text = False, ""
+        # 兜底只用于模型明确返回该文章 ID、却没给出有效分类的情况。
+        # 整批有回答不代表每篇都被回答；漏答或 ID 未匹配的文章不写标签，
+        # 留给下一轮重判，避免被永久定成「社会」。
+        text = ""
         try:
             text = complete("classify", _SYSTEM2, user, max_tokens=MAX_TOK,
                             temperature=0, json_out=True).text
             items = parse_items(text, "assignments")
             got = {short_id(a): a for a in items}
-            answered = bool(items)
         except Exception as e:
             # 日额度耗尽：直接跳出，**不要**落到下面的兜底分类。
             if is_daily_limit(e):
@@ -136,7 +134,7 @@ def classify(hours: int = 24) -> int:
             if cats:
                 total += _save(row["id"], cats[:2])
                 done_n += 1
-            elif answered:
+            elif short in got:
                 total += _save(row["id"], [FALLBACK_CATEGORY])   # 判不准 -> 兜底
                 done_n += 1
             # else: 没拿到回答，**不写库**，留给下一轮重判
@@ -144,7 +142,8 @@ def classify(hours: int = 24) -> int:
             print(f"  [二级] 批 {i//BATCH2 + 1}: {len(batch)} 篇")
         else:
             path = dump_bad("classify2", f"b{i//BATCH2 + 1}", text) if text else None
-            why = (f"JSON 解析失败（模型输出 {len(text)} 字符）" if text
+            why = ("模型未返回这些文章的分类答复（漏答或 ID 未匹配）" if got
+                   else f"JSON 解析失败（模型输出 {len(text)} 字符）" if text
                    else "调用失败")
             if path:
                 why += f"，原文见 {path}"

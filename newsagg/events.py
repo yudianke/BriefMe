@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 
 from . import db
-from .ai import complete, dump_bad, parse_items
+from .ai import complete, dump_bad, parse_items_detail
 from .models import REGIONS, WINDOW_HOURS
 
 CANDIDATES = 90   # 送给模型的候选文章数（窗口内最新的）
@@ -21,7 +22,7 @@ CANDIDATES = 90   # 送给模型的候选文章数（窗口内最新的）
 # 48 小时的完整覆盖体现在文章列表与分类页上，那里不经模型、没有预算限制。
 TOP_N = 5
 MAX_TOK = 1600        # 常规输出预算；Groq 按 max_tokens 预扣 TPM，不能随意调大
-MAX_TOK_RETRY = 2600  # 仅在解析失败时启用：宁可这一次多占些配额，也别丢掉整个 Top5
+MAX_TOK_RETRY = 2600  # 仅在结果不完整时启用：宁可重试，也别用残缺榜单覆盖旧结果
 # 排序时每多一家不同媒体，等效前移的名次数。
 # 取 0.4 是算出来的，不是拍的：重排公式是
 #   score = (TOP_N - model_rank) + DIVERSITY_W * (n_sources - 1)
@@ -61,12 +62,68 @@ _SYSTEM = (
 )
 
 
+def _complete_payload(text: str, evs: list) -> bool:
+    """允许围栏/说明前缀，但不接受 parse_json 自动补括号后的残缺载荷。"""
+    try:
+        start = min(i for c in "{[" if (i := text.find(c)) >= 0)
+        data, _ = json.JSONDecoder(strict=False).raw_decode(text[start:])
+    except ValueError:
+        return False
+    raw_events = data.get("events") if isinstance(data, dict) else data
+    return isinstance(raw_events, list) and raw_events == evs
+
+
+def _validated_events(evs: list, region: str, id_map: dict[str, str],
+                      src_of: dict[str, str]) -> tuple[list[dict], str]:
+    """整批验证榜单；榜单是一次替换，不能像翻译一样只保存抢救到的条目。"""
+    target = min(TOP_N, len(id_map))
+    if not evs or len(evs) > target:
+        return [], f"事件数应为 1–{target}，实际为 {len(evs)}"
+    events = []
+    used: set[str] = set()
+    titles: set[str] = set()
+    for model_rank, e in enumerate(evs):
+        if not isinstance(e, dict):
+            return [], "事件格式不是对象"
+        title, summary = e.get("title"), e.get("summary")
+        if not isinstance(title, str) or not title.strip():
+            return [], "事件标题为空或格式错误"
+        if not isinstance(summary, str) or not summary.strip():
+            return [], "事件纪要为空或格式错误"
+        title, summary = title.strip(), summary.strip()
+        if title in titles:
+            return [], "事件标题重复"
+        raw_ids = e.get("ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return [], "事件缺少报道 ID 列表"
+        if any(not isinstance(s, str) or s.strip() not in id_map for s in raw_ids):
+            return [], "事件包含候选之外的报道 ID"
+        ids = list(dict.fromkeys(id_map[s.strip()] for s in raw_ids))
+        if used.intersection(ids):
+            return [], "同一报道被分配给多个事件"
+        titles.add(title)
+        used.update(ids)
+        eid = hashlib.sha1(f"{region}|{db.today_key()}|{title}".encode()).hexdigest()[:16]
+        events.append({
+            "id": eid, "title": title, "summary": summary, "article_ids": ids,
+            "model_rank": model_rank,
+            "n_sources": len({src_of[i] for i in ids}),
+        })
+    # 候选少时允许小榜；全部报道确实归并为少数事件时也不强拆凑数。
+    # 否则不足目标条数视作漏答，不能覆盖此前的完整榜单。
+    if len(events) < target and used != set(id_map.values()):
+        return [], f"仅有 {len(events)}/{target} 个事件，且未覆盖全部候选"
+    return events, ""
+
+
 def build(region: str, hours: int = WINDOW_HOURS) -> int:
     rows = db.recent_articles(hours, region, limit=CANDIDATES)
     if not rows:
         print(f"  {REGIONS[region]}：窗口内无文章，跳过 Top5。")
         return 0
     id_map = {r["id"][:12]: r["id"] for r in rows}
+    src_of = {r["id"]: r["source_name"] for r in rows}
+    target = min(TOP_N, len(id_map))
     lines = []
     for r in rows:
         # 有中文译题时一并给出，帮助模型合并同一事件
@@ -76,55 +133,43 @@ def build(region: str, hours: int = WINDOW_HOURS) -> int:
         lines.append(f"{r['id'][:12]}\t[{r['source_name']}]\t{t}")
     user = (f"以下是过去 {hours} 小时 {REGIONS[region]} 的报道"
             f"（短ID<tab>来源<tab>标题）：\n" + "\n".join(lines) +
-            f"\n\n请选出最重要的 {TOP_N} 个事件。")
-    # 两段式预算：常规用 MAX_TOK，解析失败才用 MAX_TOK_RETRY 重来一次。
+            f"\n\n请选出最重要的 {target} 个事件；若全部候选报道归并后不足"
+            f" {target} 个事件，可以少于此数，但须覆盖全部候选，不要拆分同一事件凑数。")
+    # 两段式预算：常规用 MAX_TOK，结果不完整才用 MAX_TOK_RETRY 重来一次。
     # 不能一开始就给大预算——Groq 按 max_tokens 预扣 TPM（实测 max_tokens=4000
     # 会让 8000 的余量直接掉到 3900），常规调用给大了等于自找限流。
     # 国际区的候选带中文译题，输入约是国内的两倍，输出也更长：实测 completion
     # 常年在 1278/1600 一线，推理稍多就把 JSON 截断在半路，于是 Top5 整个消失。
-    evs, text = [], ""
+    events, text, why = [], "", ""
     for budget in (MAX_TOK, MAX_TOK_RETRY):
         try:
-            text = complete("events", _SYSTEM, user, max_tokens=budget,
-                            temperature=0.2, json_out=True).text
+            result = complete("events", _SYSTEM, user, max_tokens=budget,
+                              temperature=0.2, json_out=True)
         except Exception as e:
             print(f"  [Top5 {REGIONS[region]} 失败] {type(e).__name__}: {e}")
             return 0
-        evs = parse_items(text, "events")
-        if evs:
+        text = result.text
+        evs, mode = parse_items_detail(text, "events")
+        if result.finish_reason in {"length", "max_tokens"}:
+            why = f"输出被截断（{result.finish_reason}）"
+        elif mode != "json" or not _complete_payload(text, evs):
+            why = "JSON 不完整，不能用局部抢救结果替换榜单"
+        else:
+            events, why = _validated_events(evs, region, id_map, src_of)
+        if events:
             break
         if budget != MAX_TOK_RETRY:
-            print(f"  [Top5 {REGIONS[region]}] 输出不完整（{len(text)} 字符），"
+            print(f"  [Top5 {REGIONS[region]}] {why}（{len(text)} 字符），"
                   f"用 {MAX_TOK_RETRY} token 预算重试…")
 
-    if not evs:
+    if not events:
         # 别静默返回 0：过去这种情况只会打印「Top0 事件已生成」，
         # 看不出是模型没返回、JSON 坏了、还是 ID 全对不上。
         path = dump_bad("events", region, text)
-        print(f"  [Top5 {REGIONS[region]} 无结果]，模型输出 {len(text)} 字符"
+        print(f"  [Top5 {REGIONS[region]} 无完整结果] {why}。保留上一次的结果。"
+              f"模型输出 {len(text)} 字符"
               f"{('，原文见 ' + path) if path else ''}：{text[:160]!r}")
         return 0
-
-    src_of = {r["id"]: r["source_name"] for r in rows}
-    events = []
-    used: set[str] = set()
-    dropped = {"无标题": 0, "ID对不上": 0}
-    for model_rank, e in enumerate(evs[:TOP_N]):
-        title = (e.get("title") or "").strip()
-        summary = (e.get("summary") or "").strip()
-        raw_ids = e.get("ids") or []
-        ids = [id_map[str(s)] for s in raw_ids if str(s) in id_map]
-        ids = [i for i in ids if i not in used]      # 防止同一文章跨事件重复
-        if not title or not ids:
-            dropped["无标题" if not title else "ID对不上"] += 1
-            continue
-        used.update(ids)
-        eid = hashlib.sha1(f"{region}|{db.today_key()}|{title}".encode()).hexdigest()[:16]
-        events.append({
-            "id": eid, "title": title, "summary": summary, "article_ids": ids,
-            "model_rank": model_rank,
-            "n_sources": len({src_of.get(i) for i in ids}),
-        })
 
     # 排序层兑现「来源多样性权重」：模型给的重要性顺序仍是主信号，
     # 但每多一家不同媒体报道，相当于向前挪 DIVERSITY_W 个名次。
@@ -132,17 +177,10 @@ def build(region: str, hours: int = WINDOW_HOURS) -> int:
     events.sort(key=lambda e: -((TOP_N - e["model_rank"])
                                 + DIVERSITY_W * (e["n_sources"] - 1)))
 
-    if events:
-        db.save_events(region, events)
-        detail = "，".join(f"{e['n_sources']}家" for e in events)
-        print(f"  {REGIONS[region]} Top{len(events)} 事件已生成"
-              f"（覆盖 {sum(len(e['article_ids']) for e in events)} 篇报道；来源家数：{detail}）")
-    else:
-        # 模型给了 events 但一条都没留下——说明它编了不存在的短ID，或全无标题。
-        # 旧库里上一次的结果保持不动，页面不会因此变空。
-        why = "、".join(f"{k} {v} 条" for k, v in dropped.items() if v)
-        print(f"  [Top5 {REGIONS[region]} 无有效事件] 模型返回 {len(evs)} 条，"
-              f"全部被丢弃（{why or '原因不明'}）。保留上一次的结果。")
+    db.save_events(region, events)
+    detail = "，".join(f"{e['n_sources']}家" for e in events)
+    print(f"  {REGIONS[region]} Top{len(events)} 事件已生成"
+          f"（覆盖 {sum(len(e['article_ids']) for e in events)} 篇报道；来源家数：{detail}）")
     return len(events)
 
 

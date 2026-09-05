@@ -32,6 +32,7 @@ _MIGRATIONS = {
                   "trivial": "INTEGER DEFAULT 0"},
     "summaries": {"ai_text_en": "TEXT DEFAULT ''"},
     "events":    {"title_en": "TEXT DEFAULT ''", "summary_en": "TEXT DEFAULT ''"},
+    "article_categories": {"classified_at": "TEXT NOT NULL DEFAULT ''"},
 }
 
 
@@ -43,6 +44,12 @@ def init() -> None:
             for col, decl in cols.items():
                 if col not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # 旧库没有分类时间，不能假定旧纪要已看过这些分类。只回填一次，
+        # 让仍在窗口内的分类下一轮重新汇总；不删除旧纪要，失败时仍可保留。
+        conn.execute(
+            "UPDATE article_categories SET classified_at=? WHERE classified_at=''",
+            (utc_now(),),
+        )
 
 
 def window_cutoff(hours: int = WINDOW_HOURS) -> str:
@@ -196,22 +203,23 @@ RESUMMARIZE_RATIO = 0.05   # 新增文章占比低于此值就不重算纪要
 
 
 def summaries_todo(hours: int = WINDOW_HOURS) -> list[tuple[str, str]]:
-    """当天需要生成或**重写**纪要的 (region, category)。
+    """需要生成或**重写**纪要的 (region, category)。
 
     两种情况要写：
-      1. 今天还没写过；
-      2. 写过，但之后新抓到的文章已占该分类的 RESUMMARIZE_RATIO 以上。
+      1. 还没写过；
+      2. 写过，但之后新抓到或新归入该分类的文章已占 RESUMMARIZE_RATIO 以上。
 
     第 2 条是必要的：纪要按日期缓存，而文章窗口是滚动的，两者口径不同。
     同一天内文章可以整批换掉——早上的稿子滚出窗口、新稿子进来——若只看
     「今天写过没有」，纪要就会一直停在当天第一次运行时的素材上。
-    用 fetched_at 而不是 published_at 比较：判断依据是「这篇有没有被那次汇总
-    看到过」，取决于何时入库，而不是媒体何时发稿。
+    同时比较 fetched_at 与 classified_at：文章可能先抓到、之后才分类成功，
+    只有进入该分类之后才能被它的纪要看到，不能仅凭抓取时间判断。
 
     但也不能一有新稿就重写：汇总是整条流水线里最贵的一步，一天里多跑几次
     会反复烧额度，而多出三五篇通常改变不了纪要的内容。因此加一个比例门槛，
     只有素材确实换掉一部分才值得重写。
     """
+    init()  # 单独重跑纪要或 manual 时也能迁移已有数据库。
     wsql, wparams = _window_sql(hours, "a")
     with connect() as conn:
         # 取每个分类**最近一次**纪要，而不是「今天的」。
@@ -223,7 +231,7 @@ def summaries_todo(hours: int = WINDOW_HOURS) -> list[tuple[str, str]]:
             """SELECT region, category, MAX(generated_at) AS generated_at
                FROM summaries GROUP BY region, category""")}
         rows = conn.execute(
-            f"""SELECT a.region, c.category, a.fetched_at
+            f"""SELECT a.region, c.category, a.fetched_at, c.classified_at
                FROM articles a JOIN article_categories c ON c.article_id = a.id
                WHERE {wsql}""",
             wparams,
@@ -234,7 +242,7 @@ def summaries_todo(hours: int = WINDOW_HOURS) -> list[tuple[str, str]]:
         key = (r["region"], r["category"])
         total[key] = total.get(key, 0) + 1
         gen = done.get(key)
-        if gen is not None and (r["fetched_at"] or "") > gen:
+        if gen is not None and max(r["fetched_at"] or "", r["classified_at"] or "") > gen:
             fresh[key] = fresh.get(key, 0) + 1
     todo = []
     for key, n in total.items():

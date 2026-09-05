@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS dropped_titles (
 CREATE TABLE IF NOT EXISTS article_categories (
     article_id TEXT NOT NULL,
     category   TEXT NOT NULL,
+    classified_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (article_id, category)
 );
 

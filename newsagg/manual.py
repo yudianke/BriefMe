@@ -234,6 +234,10 @@ def export(en: bool = False) -> dict:
 
 def load(path: str) -> None:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    db.init()
+    # 此结果的纪要在回写分类之前已经写好，不可能包含本次刚归入的文章。
+    # 保留这个时间界限，导入后仍能发现需要补写纪要的分类。
+    result_ready_at = db.utc_now()
     rows = db.recent_articles()
     short = {r["id"][:12]: r["id"] for r in rows}
 
@@ -257,6 +261,7 @@ def load(path: str) -> None:
 
     if cl := data.get("classifications"):
         n = 0
+        classified_at = db.utc_now()
         with db.connect() as conn:
             for it in cl:
                 full = short.get(str(it.get("id", "")))
@@ -264,8 +269,8 @@ def load(path: str) -> None:
                     continue
                 for c in [c for c in (it.get("categories") or []) if c in CATEGORIES][:2]:
                     conn.execute(
-                        "INSERT OR IGNORE INTO article_categories(article_id,category) VALUES(?,?)",
-                        (full, c))
+                        "INSERT OR IGNORE INTO article_categories(article_id,category,classified_at) VALUES(?,?,?)",
+                        (full, c, classified_at))
                     n += 1
         print(f"分类回写 {n} 条(篇×类)")
 
@@ -293,7 +298,7 @@ def load(path: str) -> None:
                   + (f"（含 {n_en} 条英文）" if n_en else ""))
 
     if sm := data.get("summaries"):
-        now, today = db.utc_now(), db.today_key()
+        now, today = result_ready_at, db.today_key()
         n_en = 0
         with db.connect() as conn:
             for s in sm:

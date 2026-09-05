@@ -161,15 +161,26 @@ def clean_abstract(raw: str, limit: int = 300) -> str:
 
 
 def _parts(parts: list | None) -> list[int]:
-    """把 date-parts 拍平成 [y] / [y,m] / [y,m,d]，过滤掉 null。"""
-    if not parts:
+    """展开 date-parts；仅允许末尾缺省，避免 null 让月、日错位。"""
+    if not isinstance(parts, (list, tuple)) or not parts:
         return []
-    p = parts[0] if isinstance(parts[0], list) else parts
-    return [int(x) for x in p if x]
+    p = list(parts[0] if isinstance(parts[0], (list, tuple)) else parts)
+    if len(p) > 3:
+        return []
+    while p and p[-1] is None:
+        p.pop()
+    # Crossref 使用整数。保留对整数字符串的兼容，但不能截断小数、接受
+    # bool 或跳过中间的 null；这些都是无效元数据，应交给日期兜底处理。
+    if not p or any(isinstance(x, bool) or not isinstance(x, (int, str)) for x in p):
+        return []
+    try:
+        return [int(x) for x in p]
+    except ValueError:
+        return []
 
 
 def parse_date(parts: list | None) -> str | None:
-    """date-parts 可能是 [2026,8,14] / [2026,9] / [2026]。缺月日按 1 号补。"""
+    """缺月日按 1 号补；完整日期按日历校验，无效日期返回 None。"""
     p = _parts(parts)
     if not p:
         return None
@@ -177,9 +188,8 @@ def parse_date(parts: list | None) -> str | None:
     m = p[1] if len(p) > 1 else 1
     d = p[2] if len(p) > 2 else 1
     try:
-        return datetime(y, min(max(m, 1), 12), min(max(d, 1), 28),
-                        tzinfo=timezone.utc).isoformat()
-    except ValueError:
+        return datetime(y, m, d, tzinfo=timezone.utc).isoformat()
+    except (ValueError, OverflowError):
         return None
 
 
@@ -192,15 +202,19 @@ def resolve_date(item: dict) -> tuple[str | None, bool]:
 
     Crossref 的 `created`（记录建档时间）总是完整日期，对 IEEE 这种
     「先上线后编期号」的刊，它恰好接近论文实际可读到的时间。
-    所以：published 精确到月及以上就用它，只有年时改用 created。
+    所以：published 合法且精确到月及以上就用它；只有年或无效时，
+    尝试合法的 created。created 也无效时保留合法的 published，否则返回 None。
     """
-    pub = item.get("published", {}).get("date-parts")
-    if len(_parts(pub)) >= 2:
-        return parse_date(pub), False
-    created = item.get("created", {}).get("date-parts")
-    if _parts(created):
-        return parse_date(created), True
-    return parse_date(pub), False        # 只有年也好过没有
+    published = item.get("published")
+    pub = published.get("date-parts") if isinstance(published, dict) else None
+    pub_date = parse_date(pub)
+    if pub_date and len(_parts(pub)) >= 2:
+        return pub_date, False
+    created = item.get("created")
+    created_date = parse_date(created.get("date-parts")) if isinstance(created, dict) else None
+    if created_date:
+        return created_date, True
+    return pub_date, False        # 只有年也好过没有
 
 
 def fmt_authors(authors: list | None, keep: int = 3) -> str:
