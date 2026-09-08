@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import uuid
 from pathlib import Path
 
 from . import db
@@ -68,7 +69,10 @@ def export(en: bool = False) -> dict:
     手动模式下中文结果要等助手写回 results.json 才存在，届时再导一轮英文待办
     就得让用户跑两遍。所以改为在同一批待办里直接要求中英两版一起给出。
     """
+    db.init()
     MANUAL.mkdir(exist_ok=True)
+    batch_id = uuid.uuid4().hex
+    manifest = {"batch_id": batch_id, "trivial_ids": []}
     # 先清掉上一轮的待办文件。任务集合会随开关变化（比如 06 只有 --en 才有），
     # 残留的旧文件会被下面的 glob 收进清单，让助手去做一份本轮并不需要的工作。
     for old in MANUAL.glob("0*.md"):
@@ -182,6 +186,7 @@ def export(en: bool = False) -> dict:
     # 5. 琐碎新闻判定（只需列出琐碎的那些 ID，不必逐条表态）
     rows = db.unjudged_trivial()
     counts["trivial"] = len(rows)
+    manifest["trivial_ids"] = [r["id"] for r in rows]
     if rows:
         body = "\n".join(f"{r['id'][:12]}\t{r['title']}" for r in rows)
         _w("05-trivial.md",
@@ -212,17 +217,30 @@ def export(en: bool = False) -> dict:
                '```json\n{"titles_en":[{"id":"短ID","en":"English headline"}]}\n```\n\n'
                f"共 {len(rows)} 条：\n\n```\n{body}\n```\n")
 
+    if en:
+        rows = db.summaries_without_en()
+        counts["summary_translations"] = len(rows)
+        if rows:
+            tasks = [{"region": r["region"], "category": r["category"], "date": r["date"],
+                      "generated_at": r["generated_at"], "text": r["ai_text"], "text_en": ""}
+                     for r in rows]
+            _w("08-summary-translations.md",
+               "# 既有纪要补译\n\n将 text 翻译到 text_en，保留其余字段。"
+               "结果放在 results.json 的 summary_translations 数组中。\n\n"
+               + json.dumps(tasks, ensure_ascii=False, indent=2))
+    _w("batch.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     # 汇总说明
     todo = [f"- `{f}`" for f in sorted(p.name for p in MANUAL.glob("0*.md"))]
     _w("README.md",
        "# 待办（Claude Code 模式）\n\n"
        "本目录由 `python run.py --manual` 生成，用于**不消耗 API 额度**地完成 AI 环节。\n\n"
        "## 给 Claude Code 的指示\n\n"
+       f'结果顶层必须包含 "batch_id": "{batch_id}"，以匹配本轮任务。\n\n'
        "请依次处理下列文件，每个文件顶部都写明了任务与输出格式：\n\n"
        + "\n".join(todo) +
        "\n\n把所有结果**合并成一个** `manual/results.json`（顶层键可同时包含 "
        "`translations` / `classifications` / `events` / `summaries` / `trivial`"
-       + ("／`titles_en`，且 events 与 summaries 里要带上英文字段" if en else "")
+       + ("／`titles_en`／`summary_translations`，且 events 与 summaries 里要带上英文字段" if en else "")
        + "），然后运行：\n\n"
        "```bash\npython -m newsagg.manual load manual/results.json && python -m newsagg.render\n```\n\n"
        "## 当前待办量\n\n"
@@ -232,6 +250,75 @@ def export(en: bool = False) -> dict:
 
 # ----------------------------------------------------------------- 回写
 
+def _validate_results(data, rows, manifest):
+    """Reject malformed or cross-region results before the first content write."""
+    if not isinstance(data, dict):
+        raise ValueError("结果必须是 JSON 对象")
+    short = {r["id"][:12]: r for r in rows}
+    if "batch_id" in data and (not manifest or data["batch_id"] != manifest.get("batch_id")):
+        raise ValueError("结果 batch_id 与当前导出任务不匹配，请使用对应批次结果")
+    for key in ("translations", "titles_en", "classifications", "summaries", "summary_translations"):
+        if key not in data:
+            continue
+        if not isinstance(data[key], list) or any(not isinstance(x, dict) for x in data[key]):
+            raise ValueError(f"{key} 必须是对象数组")
+        for item in data[key]:
+            if key in {"translations", "titles_en", "classifications"}:
+                if not isinstance(item.get("id"), str) or item["id"] not in short:
+                    raise ValueError(f"{key} 包含当前窗口之外的 ID")
+            else:
+                if item.get("region") not in REGIONS or item.get("category") not in CATEGORIES:
+                    raise ValueError("纪要地区或分类无效")
+            if key == "classifications":
+                cats = item.get("categories")
+                if not isinstance(cats, list) or not 1 <= len(cats) <= 2 or any(c not in CATEGORIES for c in cats):
+                    raise ValueError("分类必须包含 1–2 个合法类别")
+            value_key = {"translations": "zh", "titles_en": "en", "summaries": "text",
+                         "summary_translations": "text_en"}.get(key)
+            if value_key and (not isinstance(item.get(value_key), str) or not item[value_key].strip()):
+                raise ValueError(f"{key} 缺少有效的 {value_key}")
+            for field in ("text_en", "date", "generated_at"):
+                if field in item and not isinstance(item[field], str):
+                    raise ValueError(f"{field} 必须是字符串")
+            if key == "summary_translations" and not all(item.get(f) for f in ("date", "generated_at")):
+                raise ValueError("补译纪要缺少原记录版本")
+    evs = data.get("events", {})
+    if not isinstance(evs, dict):
+        raise ValueError("events 必须按地区分组")
+    for region, items in evs.items():
+        if region not in REGIONS or not isinstance(items, list) or len(items) > TOP_N:
+            raise ValueError("事件地区或数量无效")
+        used, titles = set(), set()
+        for e in items:
+            if not isinstance(e, dict):
+                raise ValueError("事件必须是对象")
+            for key in ("title", "summary"):
+                if not isinstance(e.get(key), str) or not e[key].strip():
+                    raise ValueError(f"事件缺少 {key}")
+            for key in ("title_en", "summary_en"):
+                if key in e and not isinstance(e[key], str):
+                    raise ValueError(f"{key} 必须是字符串")
+            ids = e.get("ids")
+            if not isinstance(ids, list) or not ids:
+                raise ValueError("事件必须引用报道")
+            for sid in ids:
+                if not isinstance(sid, str) or sid not in short or short[sid]["region"] != region:
+                    raise ValueError("事件包含无效或跨地区报道 ID")
+                if sid in used:
+                    raise ValueError("事件重复引用同一报道")
+                used.add(sid)
+            if e["title"].strip() in titles:
+                raise ValueError("事件标题重复")
+            titles.add(e["title"].strip())
+    if "trivial" in data:
+        if not manifest or data.get("batch_id") != manifest.get("batch_id"):
+            raise ValueError("琐碎判定需要匹配的 batch_id，请重新导出并处理该批次")
+        tv = data["trivial"]
+        allowed = {sid[:12] for sid in manifest.get("trivial_ids", [])}
+        if not isinstance(tv, list) or any(not isinstance(sid, str) or sid not in allowed for sid in tv):
+            raise ValueError("琐碎判定含本批未送审的文章")
+
+
 def load(path: str) -> None:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     db.init()
@@ -239,6 +326,9 @@ def load(path: str) -> None:
     # 保留这个时间界限，导入后仍能发现需要补写纪要的分类。
     result_ready_at = db.utc_now()
     rows = db.recent_articles()
+    manifest_path = Path(path).parent / "batch.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+    _validate_results(data, rows, manifest)
     short = {r["id"][:12]: r["id"] for r in rows}
 
     if tr := data.get("translations"):
@@ -311,12 +401,16 @@ def load(path: str) -> None:
                     (s["region"], s["category"], today, s["text"].strip(), text_en, now))
         print(f"分类纪要回写 {len(sm)} 段" + (f"（含 {n_en} 段英文）" if n_en else ""))
 
+    for item in data.get("summary_translations", []):
+        db.set_summary_en(item["region"], item["category"], item["text_en"].strip(),
+                          item["date"], item["generated_at"])
+
     # 琐碎判定：给出的 ID 标为琐碎；本批送审过的全部记为「已判定」，
     # 这样未被列出的就等于「判过=不琐碎」，下次不会重复送审。
     if (tv := data.get("trivial")) is not None:
         ids = [short[str(s)] for s in tv if str(s) in short]
         n = db.set_trivial(ids)
-        judged = [r["id"] for r in db.unjudged_trivial()]
+        judged = [sid for sid in manifest["trivial_ids"] if sid in short.values()]
         db.mark_judged(judged)
         print(f"琐碎新闻标记 {n} 条（本批 {len(judged)} 条已完成判定）")
 

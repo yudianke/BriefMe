@@ -20,11 +20,17 @@ from newsagg import db                                    # noqa: E402
 from newsagg.models import WINDOW_HOURS                    # noqa: E402
 
 
+def _print(text: str) -> None:
+    """Keep diagnostics usable on GBK consoles, including unusual source titles."""
+    encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+    print(text.encode(encoding, errors='backslashreplace').decode(encoding))
+
+
 def main() -> int:
     out = ROOT / "output"
     pages = sorted(out.glob("*.html"))
     if not pages:
-        print("output/ 里没有页面，先跑 python -m newsagg.render")
+        _print("output/ 里没有页面，先跑 python -m newsagg.render")
         return 2
     blob = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in pages)
 
@@ -34,16 +40,16 @@ def main() -> int:
 
     seen = len(rows) - len(missing)
     pct = 100 * seen // len(rows) if rows else 100
-    print(f"窗口 {WINDOW_HOURS}h：{len(rows)} 篇，站上可见 {seen} 篇（{pct}%），"
+    _print(f"窗口 {WINDOW_HOURS}h：{len(rows)} 篇，站上可见 {seen} 篇（{pct}%），"
           f"看不见 {len(missing)} 篇  [{len(pages)} 个页面]")
     if not missing:
-        print("✅ 通过：不存在抓到了却在站上看不到的文章")
+        _print("[OK] 通过：不存在抓到了却在站上看不到的文章")
         return 0
-    print("❌ 以下文章在任何页面上都找不到：")
+    _print("[FAIL] 以下文章在任何页面上都找不到：")
     for r in missing[:15]:
-        print(f"    [{r['source_name']}] {r['title'][:60]}")
+        _print(f"    [{r['source_name']}] {r['title'][:60]}")
     if len(missing) > 15:
-        print(f"    …… 另有 {len(missing) - 15} 篇")
+        _print(f"    …… 另有 {len(missing) - 15} 篇")
     return 1
 
 

@@ -257,6 +257,7 @@ def fetch_journal(j: dict, days: int, stats: dict | None = None) -> list[dict]:
     # 比 offset 稳（offset 超过一定深度会被拒），每页返回 next-cursor 供下一页用。
     items: list[dict] = []
     cursor, total = "*", None
+    complete = False
     for _ in range(MAX_PAGES):
         params = urllib.parse.urlencode({
             "filter": f"from-created-date:{since_str},type:journal-article",
@@ -278,9 +279,14 @@ def fetch_journal(j: dict, days: int, stats: dict | None = None) -> list[dict]:
         items.extend(page)
         cursor = msg.get("next-cursor") or ""
         # 取满了或没有下一页就停
-        if not cursor or not page or (total is not None and len(items) >= total):
+        if not page or (total is not None and len(items) >= total):
+            complete = total is None or len(items) >= total
+            break
+        if not cursor:
+            complete = total is None
             break
     if stats is not None:
+        stats["complete"] = complete
         stats["fetched"] = len(items)
         stats["total"] = total if total is not None else len(items)
     data = {"message": {"items": items}}
@@ -396,21 +402,31 @@ def refresh_metrics(force: bool = False) -> int:
 
 # ---------- 入口 ----------
 
-def _last_fetch() -> str | None:
+def _record_fetch(journal_id: str, complete: bool, error: str = "") -> None:
+    now = db.utc_now()
     with db.connect() as conn:
-        r = conn.execute("SELECT MAX(fetched_at) g FROM papers").fetchone()
-    return r["g"] if r else None
+        conn.execute("""INSERT INTO journal_fetch_state
+                        (journal_id,last_attempt_at,last_success_at,error) VALUES(?,?,?,?)
+                        ON CONFLICT(journal_id) DO UPDATE SET
+                        last_attempt_at=excluded.last_attempt_at,
+                        last_success_at=CASE WHEN excluded.error='' THEN excluded.last_success_at
+                                             ELSE journal_fetch_state.last_success_at END,
+                        error=excluded.error""",
+                     (journal_id, now, now if complete else "", "" if complete else error or "抓取未完成"))
 
 
 def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
     """抓全部期刊。返回新增论文数。距上次抓取不足 FETCH_EVERY_HOURS 则跳过。"""
     db.init()
-    last = _last_fetch()
-    if not force and last and last > db.window_cutoff(FETCH_EVERY_HOURS):
-        print(f"  学术期刊：{FETCH_EVERY_HOURS}h 内已抓过，跳过（上次 {last[:16]}）")
-        return 0
-
     _, journals = load_journals()
+    with db.connect() as conn:
+        states = {r["journal_id"]: dict(r) for r in conn.execute("SELECT * FROM journal_fetch_state")}
+    cutoff = db.window_cutoff(FETCH_EVERY_HOURS)
+    journals = [j for j in journals if force or j["id"] not in states
+                or states[j["id"]]["error"] or states[j["id"]]["last_success_at"] <= cutoff]
+    if not journals:
+        print(f"  学术期刊：各刊均在 {FETCH_EVERY_HOURS}h 内完整抓取，跳过。")
+        return 0
     print(f"  抓取 {len(journals)} 本期刊（过去 {days} 天）…")
     results: dict[str, tuple] = {}
 
@@ -433,6 +449,7 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
         _, papers, st, err = results.get(j["id"], (j, [], {}, None))
         if err is not None:
             print(f"    [ERR] {j['id']:<14} {j['name_en']:<34} 失败: {err}")
+            _record_fetch(j["id"], False, str(err))
             continue
         junk = st.get("junk", 0)
         total_junk += junk
@@ -445,7 +462,8 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
                 + ("，已全部取回]" if got is not None and crossref_total is not None
                    and got >= crossref_total else f"，取回 {got}]")
                 ) if crossref_total is not None else ""
-        print(f"    [OK ] {j['id']:<14} {j['name_en']:<34} 入库 {len(papers):>4} 篇"
+        status = "OK" if st.get("complete") else "部分"
+        print(f"    [{status}] {j['id']:<14} {j['name_en']:<34} 取回 {len(papers):>4} 篇"
               + (f"，滤除 {junk:>3} 条" if junk else "") + span)
 
     if allp:
@@ -453,7 +471,11 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
         total_new = db.upsert_papers(allp)
         if n_ab:
             print(f"    OpenAlex 补充摘要 {n_ab} 篇")
-    print(f"  论文新增 {total_new} 篇（窗口内共 {len(allp)} 篇）"
+    for j in journals:
+        result = results.get(j["id"])
+        if result and result[3] is None:
+            _record_fetch(j["id"], bool(result[2].get("complete")), "分页未完整取回，下轮重试")
+    print(f"  论文新增 {total_new} 篇（本轮取回 {len(allp)} 篇）"
           + (f"，滤除 {total_junk} 条非研究条目" if total_junk else ""))
 
     n_metric = refresh_metrics()

@@ -71,7 +71,7 @@
            class="count">{{ c.count }}</span></a>
         <ul class="titles">
           {% for p in c.papers %}
-          <li data-source="{{ p.journal_id }}">
+          <li data-source="{{ p.journal_id }}"{% if loop.index0 >= 6 %} hidden{% endif %}>
             <div class="t">
               <a class="t-main" href="{{ p.url }}" target="_blank" rel="noopener">{{ p.title }}</a>
               {% if p.title_zh %}<span class="t-alt i18n-zh">{{ p.title_zh }}</span>{% endif %}

@@ -35,6 +35,7 @@
               <span class="rank">{{ loop.index }}</span>
               <h3 class="ev-title">{{ m.t(e.title, e.title_en) }}</h3>
             </div>
+            <p class="sum-note">{{ m.t("榜单生成于", "List generated") }} {{ m.time_tag(e.generated_at) }}</p>
             {% if e.summary %}<p class="ev-sum">{{ m.t(e.summary, e.summary_en) }}</p>{% endif %}
             {# 计数与徽章都按「媒体」而非「文章」：排序权重看的是来源多样性，
                显示成篇数会让读者看不出这一点，同一家重复出现也没有信息量。 #}

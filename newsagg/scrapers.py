@@ -155,8 +155,11 @@ ZB_MAX = 60  # 单次最多解析的文章数，避免请求过多
 def zaobao(src: dict, hours: int) -> list[Article]:
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=hours)
-    # 先按 URL 里的日期粗筛（窗口最多跨两天）
-    valid_days = {(now - timedelta(days=d)).strftime("%Y%m%d") for d in range(0, 3)}
+    local_zone = timezone(timedelta(hours=8))
+    first_day = cutoff.astimezone(local_zone).date()
+    last_day = now.astimezone(local_zone).date()
+    valid_days = {(first_day + timedelta(days=d)).strftime("%Y%m%d")
+                  for d in range((last_day - first_day).days + 1)}
 
     cand: dict[str, str] = {}   # url -> title
     with _client() as c:

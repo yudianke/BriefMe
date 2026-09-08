@@ -35,6 +35,12 @@
     <main class="region-main">
       <section class="summary">
         <h2>{{ m.t('AI 事件纪要', 'AI event brief') }}</h2>
+        {% if summary_status and summary_status.generated_at %}
+          <p class="sum-note">{{ m.t('纪要生成于', 'Brief generated') }} {{ m.time_tag(summary_status.generated_at) }}</p>
+          {% if summary_status.stale %}
+          <p class="sum-note">{{ m.t('报道已更新，纪要待更新。', 'Reports have changed; the brief is awaiting an update.') }}</p>
+          {% endif %}
+        {% endif %}
         {% if summary %}
           <div class="i18n-zh">
             {% for line in summary.split('\n') if line.strip() %}
@@ -49,6 +55,8 @@
           <p class="sum-note">{{
             m.t('纪要基于该分类全部来源撰写，不随左侧筛选变化。',
                 'The brief covers every source in this category and does not change with the filter.') }}</p>
+        {% elif summary_status and summary_status.expired %}
+          <p class="empty">{{ m.t('旧纪要已超出当前阅读窗口，暂不展示。', 'The previous brief is outside the reading window and is hidden.') }}</p>
         {% else %}
           <p class="empty">{{ m.t('（尚无 AI 纪要，运行 python run.py 后生成）',
                                   '(No AI brief yet — run python run.py to generate one.)') }}</p>

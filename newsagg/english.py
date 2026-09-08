@@ -18,7 +18,7 @@ from __future__ import annotations
 
 
 from . import db
-from .ai import complete, parse_items, short_id
+from .ai import complete, parse_items, short_id, is_daily_limit
 from .models import WINDOW_HOURS
 
 TITLE_BATCH = 25       # 标题短，一批 25 条
@@ -101,6 +101,8 @@ def titles(hours: int = WINDOW_HOURS) -> int:
                             max_tokens=TITLE_MAX_TOK, temperature=0,
                             json_out=True).text
         except Exception as e:
+            if is_daily_limit(e):
+                raise
             print(f"  [英文译题批 {i // TITLE_BATCH + 1} 失败] {type(e).__name__}: {e}")
             continue
         ok = set()
@@ -137,6 +139,8 @@ def summaries() -> int:
                             max_tokens=TEXT_MAX_TOK, temperature=0,
                             json_out=True).text
         except Exception as e:
+            if is_daily_limit(e):
+                raise
             print(f"  [英文纪要批 {n} 失败] {type(e).__name__}: {e}")
             continue
         ok = 0
@@ -145,7 +149,7 @@ def summaries() -> int:
             row = id_map.get(str(item.get("id", "") or "").strip())
             en = (item.get("en") or "").strip()
             if row is not None and en:
-                db.set_summary_en(row["region"], row["category"], en)
+                db.set_summary_en(row["region"], row["category"], en, row["date"], row["generated_at"])
                 ok += 1
         done += ok
         _batch_log(f"  英文纪要批 {n}", ok, len(batch), "段", text)
@@ -173,14 +177,17 @@ def events() -> int:
                             max_tokens=TEXT_MAX_TOK, temperature=0,
                             json_out=True).text
         except Exception as e:
+            if is_daily_limit(e):
+                raise
             print(f"  [英文 Top5 批 {n} 失败] {type(e).__name__}: {e}")
             continue
         ok = 0
         for item in parse_items(text):
             row = id_map.get(short_id(item))
             title_en = (item.get("title") or "").strip()
-            if row is not None and title_en:
-                db.set_event_en(row["id"], title_en, (item.get("summary") or "").strip())
+            summary_en = (item.get("summary") or "").strip()
+            if row is not None and title_en and summary_en:
+                db.set_event_en(row["id"], title_en, summary_en)
                 ok += 1
         done += ok
         _batch_log(f"  英文 Top5 批 {n}", ok, len(batch), "条", text)
@@ -197,6 +204,9 @@ def run_all(hours: int = WINDOW_HOURS) -> int:
         try:
             total += fn()
         except Exception as e:
+            if is_daily_limit(e):
+                print("  英文处理因当日额度耗尽停止，已完成结果保留。")
+                break
             print(f"  [英文{label} 中断] {type(e).__name__}: {e}")
     return total
 

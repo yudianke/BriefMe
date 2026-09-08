@@ -5,10 +5,11 @@
 """
 from __future__ import annotations
 
-import re
+from urllib.parse import urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+from .content import clean_news_excerpt
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
@@ -16,7 +17,7 @@ LIMIT = 300  # 节选最多字数
 
 
 def _clean(text: str) -> str:
-    return re.sub(r"\s+", " ", text or "").strip()
+    return clean_news_excerpt(text)
 
 
 def fetch_opening(url: str, timeout: float = 12.0) -> str:
@@ -26,6 +27,9 @@ def fetch_opening(url: str, timeout: float = 12.0) -> str:
                           headers={"User-Agent": UA}) as c:
             r = c.get(url)
             if r.status_code != 200 or "html" not in r.headers.get("content-type", ""):
+                return ""
+            final_url = str(r.url)
+            if urlsplit(final_url).hostname in {"news.google.com", "consent.google.com"}:
                 return ""
             soup = BeautifulSoup(r.text, "html.parser")
     except Exception:
@@ -50,6 +54,7 @@ def fetch_opening(url: str, timeout: float = 12.0) -> str:
 
 def backfill_excerpt(row) -> str:
     """给一篇文章拿到可用的判定文本：优先已有 excerpt，否则现抓正文开头。"""
-    if row["excerpt"] and len(row["excerpt"].strip()) > 40:
-        return row["excerpt"].strip()[:LIMIT]
+    existing = _clean(row["excerpt"])
+    if len(existing) > 40:
+        return existing[:LIMIT]
     return fetch_opening(row["url"])

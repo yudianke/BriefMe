@@ -15,12 +15,22 @@ from .models import DDL, SOURCE_WINDOW_HOURS, WINDOW_HOURS, Article
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "news.db"
 
 
+class _Connection(sqlite3.Connection):
+    """Commit/rollback on context exit, then release the database file handle."""
+
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
 def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     # timeout：抓取阶段是多线程并发的，各线程会各自写 dropped_titles。
     # SQLite 同一时刻只允许一个写者，撞上时默认立刻抛 "database is locked"；
     # 给 10 秒等待窗口即可，这些写入都极小，实际几乎不会等到。
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0, factory=_Connection)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -29,8 +39,9 @@ def connect() -> sqlite3.Connection:
 # 已存在的表不会自动长出新列，所以每次加列都要在这里登记一条）。
 _MIGRATIONS = {
     "articles":  {"title_zh": "TEXT DEFAULT ''", "title_en": "TEXT DEFAULT ''",
-                  "trivial": "INTEGER DEFAULT 0"},
-    "summaries": {"ai_text_en": "TEXT DEFAULT ''"},
+                  "trivial": "INTEGER DEFAULT 0", "updated_at": "TEXT NOT NULL DEFAULT ''",
+                  "last_seen_at": "TEXT NOT NULL DEFAULT ''"},
+    "summaries": {"ai_text_en": "TEXT DEFAULT ''", "invalidated_at": "TEXT NOT NULL DEFAULT ''"},
     "events":    {"title_en": "TEXT DEFAULT ''", "summary_en": "TEXT DEFAULT ''"},
     "article_categories": {"classified_at": "TEXT NOT NULL DEFAULT ''"},
 }
@@ -50,6 +61,10 @@ def init() -> None:
             "UPDATE article_categories SET classified_at=? WHERE classified_at=''",
             (utc_now(),),
         )
+        # 精确清理已确认的站点通用说明；不猜测或删除真实新闻节选。
+        from .content import GOOGLE_NEWS_DESCRIPTION
+        conn.execute("UPDATE articles SET excerpt='', updated_at=? WHERE lower(trim(excerpt))=?",
+                     (utc_now(), GOOGLE_NEWS_DESCRIPTION.lower()))
 
 
 def window_cutoff(hours: int = WINDOW_HOURS) -> str:
@@ -76,7 +91,10 @@ def _window_sql(hours: int = WINDOW_HOURS, alias: str = "") -> tuple[str, list]:
             continue
         sql += f" OR ({p}source = ? AND {p}published_at >= ?)"
         params += [sid, window_cutoff(h)]
-    return sql + ")", params
+    # 包括放宽窗口的媒体在内，未来新闻仅留库，不进入页面或 AI 输入。
+    # 不提前放行：到达媒体标注的发布时间后，会自然进入滚动窗口。
+    params.append(utc_now())
+    return "(" + sql + f") AND {p}published_at <= ?)", params
 
 
 def utc_now() -> str:
@@ -116,6 +134,13 @@ fetch 那边的 `seen` 集合拦不住：它按 link 去重，而 link 每次都
 _DUP_PATTERN = f"<重复抓取：同源同标题且发布时间相差 <{DUP_WINDOW_HOURS}h>"
 
 
+def _invalidate_briefs(conn, article_id: str, region: str, changed_at: str) -> None:
+    # Keep the original generation time and text so a failed refresh remains reviewable.
+    conn.execute("""UPDATE summaries SET invalidated_at=? WHERE region=? AND category IN
+                    (SELECT category FROM article_categories WHERE article_id=?)""",
+                 (changed_at, region, article_id))
+
+
 def upsert_articles(articles: list[Article]) -> int:
     """按 id(url 哈希) 去重插入，返回新增条数。
 
@@ -127,8 +152,32 @@ def upsert_articles(articles: list[Article]) -> int:
     dup_hit: list[dict] = []
     with connect() as conn:
         for a in articles:
-            # id<>? 是必须的：同一篇被原样重抓（同 url 同 id）不算「重复抓取」，
-            # 交给下面的 INSERT OR IGNORE 静默跳过即可，否则会往留档里灌无意义的行。
+            from .content import clean_news_excerpt
+            a.excerpt = clean_news_excerpt(a.excerpt)
+            old = conn.execute("SELECT * FROM articles WHERE id=?", (a.id,)).fetchone()
+            if old:
+                excerpt = a.excerpt or clean_news_excerpt(old["excerpt"])
+                identity_changed = any(old[k] != getattr(a, k) for k in ("title", "lang", "region"))
+                changed = identity_changed or old["published_at"] != a.published_at or old["excerpt"] != excerpt
+                classification_changed = identity_changed or old["excerpt"] != excerpt
+                now = utc_now()
+                if changed:
+                    _invalidate_briefs(conn, a.id, old["region"], now)
+                conn.execute(
+                    """UPDATE articles SET source=?,source_name=?,region=?,title=?,lang=?,
+                       published_at=?,excerpt=?,last_seen_at=?,updated_at=?,
+                       title_zh=CASE WHEN ? THEN '' ELSE title_zh END,
+                       title_en=CASE WHEN ? THEN '' ELSE title_en END,
+                       trivial=CASE WHEN ? THEN 0 ELSE trivial END WHERE id=?""",
+                    (a.source,a.source_name,a.region,a.title,a.lang,a.published_at,excerpt,
+                     a.fetched_at or now, now if changed else old["updated_at"],
+                     identity_changed,identity_changed,classification_changed,a.id))
+                if classification_changed:
+                    conn.execute("DELETE FROM article_categories WHERE article_id=?", (a.id,))
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='trivial_judged'").fetchone():
+                        conn.execute("DELETE FROM trivial_judged WHERE article_id=?", (a.id,))
+                continue
+            # 同 URL 已在上面走更新；这里只留档「不同 URL、同源同标题」的重复。
             # 同一次调用里的多条共用这个 connection，SQLite 看得见自己刚插入、尚未提交
             # 的行，所以同一批内的重复也会被后一条的这次查询命中。
             if conn.execute(
@@ -143,10 +192,10 @@ def upsert_articles(articles: list[Article]) -> int:
                 continue
             cur = conn.execute(
                 """INSERT OR IGNORE INTO articles
-                   (id, source, source_name, region, title, url, lang, published_at, excerpt, fetched_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                   (id, source, source_name, region, title, url, lang, published_at, excerpt, fetched_at, last_seen_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (a.id, a.source, a.source_name, a.region, a.title, a.url,
-                 a.lang, a.published_at, a.excerpt, a.fetched_at),
+                 a.lang, a.published_at, a.excerpt, a.fetched_at, a.fetched_at),
             )
             inserted += cur.rowcount
     record_dropped(dup_hit)
@@ -230,8 +279,12 @@ def summaries_todo(hours: int = WINDOW_HOURS) -> list[tuple[str, str]]:
         done = {(r["region"], r["category"]): r["generated_at"] for r in conn.execute(
             """SELECT region, category, MAX(generated_at) AS generated_at
                FROM summaries GROUP BY region, category""")}
+        invalidated = {(r["region"], r["category"]) for r in conn.execute(
+            """SELECT region,category FROM summaries s WHERE invalidated_at>generated_at
+               AND NOT EXISTS (SELECT 1 FROM summaries newer WHERE newer.region=s.region
+                 AND newer.category=s.category AND newer.generated_at>s.generated_at)""")}
         rows = conn.execute(
-            f"""SELECT a.region, c.category, a.fetched_at, c.classified_at
+            f"""SELECT a.region, c.category, a.fetched_at, a.updated_at, c.classified_at
                FROM articles a JOIN article_categories c ON c.article_id = a.id
                WHERE {wsql}""",
             wparams,
@@ -242,11 +295,11 @@ def summaries_todo(hours: int = WINDOW_HOURS) -> list[tuple[str, str]]:
         key = (r["region"], r["category"])
         total[key] = total.get(key, 0) + 1
         gen = done.get(key)
-        if gen is not None and max(r["fetched_at"] or "", r["classified_at"] or "") > gen:
+        if gen is not None and max(r["fetched_at"] or "", r["classified_at"] or "", r["updated_at"] or "") > gen:
             fresh[key] = fresh.get(key, 0) + 1
     todo = []
     for key, n in total.items():
-        if key not in done:
+        if key not in done or key in invalidated or done[key] < window_cutoff(hours):
             todo.append(key)                                   # 没写过
         elif fresh.get(key, 0) >= max(1, n * RESUMMARIZE_RATIO):
             todo.append(key)                                   # 素材换掉够多
@@ -295,33 +348,69 @@ def set_title_en(article_id: str, title_en: str) -> None:
         conn.execute("UPDATE articles SET title_en=? WHERE id=?", (title_en, article_id))
 
 
+def summary_status(region: str, category: str, hours: int = WINDOW_HOURS) -> dict:
+    """Expose the brief's own age and input changes, independently of page generation."""
+    with connect() as conn:
+        row = conn.execute("""SELECT * FROM summaries WHERE region=? AND category=?
+                              ORDER BY generated_at DESC LIMIT 1""", (region, category)).fetchone()
+    if row is None:
+        return {"text": "", "text_en": "", "generated_at": "", "stale": False, "expired": False}
+    expired = row["generated_at"] < window_cutoff(hours)
+    articles = recent_by_category(region, category, hours)
+    with connect() as conn:
+        classified = {r["article_id"]: r["classified_at"] for r in conn.execute(
+            "SELECT article_id,classified_at FROM article_categories WHERE category=?", (category,))}
+    stale = expired or row["invalidated_at"] > row["generated_at"] or any(max(a["fetched_at"], a["updated_at"], classified.get(a["id"], ""))
+                           > row["generated_at"] for a in articles)
+    return {"text": "" if expired else row["ai_text"],
+            "text_en": "" if expired else row["ai_text_en"] or row["ai_text"],
+            "generated_at": row["generated_at"], "stale": stale, "expired": expired}
+
+
 def summaries_without_en() -> list[sqlite3.Row]:
-    """当天已有中文纪要、但还没有英文版的 (region, category)。"""
+    """Translate the latest, still displayable brief for each active category."""
     with connect() as conn:
-        return conn.execute(
-            """SELECT region, category, ai_text FROM summaries
-               WHERE date=? AND ai_text!='' AND (ai_text_en IS NULL OR ai_text_en='')""",
-            (today_key(),),
-        ).fetchall()
+        rows = conn.execute(
+            """SELECT s.* FROM summaries s WHERE generated_at>=? AND ai_text!=''
+               AND (ai_text_en IS NULL OR ai_text_en='')
+               AND NOT EXISTS (SELECT 1 FROM summaries newer WHERE newer.region=s.region
+                   AND newer.category=s.category AND newer.generated_at>s.generated_at)""",
+            (window_cutoff(),)).fetchall()
+    return [r for r in rows if recent_by_category(r["region"], r["category"])]
 
 
-def set_summary_en(region: str, category: str, text_en: str) -> None:
+def set_summary_en(region: str, category: str, text_en: str,
+                   date: str | None = None, generated_at: str | None = None) -> None:
     with connect() as conn:
-        conn.execute(
-            "UPDATE summaries SET ai_text_en=? WHERE region=? AND category=? AND date=?",
-            (text_en, region, category, today_key()),
-        )
+        if date is None:
+            latest = conn.execute("""SELECT date FROM summaries WHERE region=? AND category=?
+                                     ORDER BY generated_at DESC LIMIT 1""", (region, category)).fetchone()
+            if not latest:
+                return
+            date = latest["date"]
+        sql = "UPDATE summaries SET ai_text_en=? WHERE region=? AND category=? AND date=?"
+        params = [text_en, region, category, date]
+        if generated_at is not None:
+            sql += " AND generated_at=?"
+            params.append(generated_at)
+        conn.execute(sql, params)
 
 
 def events_without_en() -> list[sqlite3.Row]:
-    """当天已生成、但还没有英文标题/纪要的事件。"""
     with connect() as conn:
-        return conn.execute(
-            """SELECT id, title, summary FROM events
-               WHERE date=? AND (title_en IS NULL OR title_en='')
-               ORDER BY region, rank""",
-            (today_key(),),
-        ).fetchall()
+        rows = conn.execute(
+            """SELECT e.* FROM events e WHERE generated_at>=?
+               AND (coalesce(title_en,'')='' OR coalesce(summary_en,'')='')
+               AND date=(SELECT date FROM events newer WHERE newer.region=e.region
+                         ORDER BY generated_at DESC LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM event_articles ea JOIN articles a ON a.id=ea.article_id
+                               WHERE ea.event_id=e.id AND a.updated_at>e.generated_at)
+               ORDER BY region,rank""", (window_cutoff(),)).fetchall()
+        wsql, params = _window_sql(alias="a")
+        return [r for r in rows if conn.execute(
+            f"""SELECT 1 FROM event_articles ea JOIN articles a ON a.id=ea.article_id
+                WHERE ea.event_id=? AND a.region=? AND {wsql} LIMIT 1""",
+            (r["id"], r["region"], *params)).fetchone()]
 
 
 def set_event_en(event_id: str, title_en: str, summary_en: str) -> None:
@@ -331,8 +420,14 @@ def set_event_en(event_id: str, title_en: str, summary_en: str) -> None:
 
 
 def set_excerpt(article_id: str, excerpt: str) -> None:
+    from .content import clean_news_excerpt
+    excerpt = clean_news_excerpt(excerpt)
     with connect() as conn:
-        conn.execute("UPDATE articles SET excerpt=? WHERE id=?", (excerpt, article_id))
+        row = conn.execute("SELECT region,excerpt FROM articles WHERE id=?", (article_id,)).fetchone()
+        if row and row["excerpt"] != excerpt:
+            _invalidate_briefs(conn, article_id, row["region"], utc_now())
+        conn.execute("UPDATE articles SET excerpt=?,updated_at=? WHERE id=? AND excerpt!=?",
+                     (excerpt, utc_now(), article_id, excerpt))
 
 
 def set_trivial(article_ids: list[str]) -> int:
@@ -432,21 +527,27 @@ def save_events(region: str, events: list[dict]) -> None:
 
 
 def top_events(region: str, limit: int = 5, hours: int = WINDOW_HOURS) -> list[dict]:
-    """当天 Top 事件 + 其成员文章（成员同样受窗口约束）。"""
+    """最近一批仍有效的 Top 事件及窗口内成员，跨日不混合旧榜单。"""
     with connect() as conn:
         evs = conn.execute(
-            "SELECT * FROM events WHERE region=? AND date=? ORDER BY rank LIMIT ?",
-            (region, today_key(), limit),
+            """SELECT * FROM events WHERE region=? AND generated_at>=?
+               AND date=(SELECT date FROM events WHERE region=? ORDER BY generated_at DESC LIMIT 1)
+               ORDER BY rank LIMIT ?""",
+            (region, window_cutoff(hours), region, limit),
         ).fetchall()
         wsql, wparams = _window_sql(hours, "a")
         out = []
         for e in evs:
+            if conn.execute("""SELECT 1 FROM event_articles ea JOIN articles a ON a.id=ea.article_id
+                               WHERE ea.event_id=? AND a.updated_at>? LIMIT 1""",
+                            (e["id"], e["generated_at"])).fetchone():
+                continue
             arts = conn.execute(
                 f"""SELECT a.* FROM articles a
                    JOIN event_articles ea ON ea.article_id=a.id
-                   WHERE ea.event_id=? AND {wsql}
+                    WHERE ea.event_id=? AND a.region=? AND {wsql}
                    ORDER BY a.published_at DESC""",
-                (e["id"], *wparams),
+                (e["id"], region, *wparams),
             ).fetchall()
             if arts:
                 # 按媒体去重，每家只留最新一篇。首页要展示的是「这件事有几家在报」，
@@ -458,6 +559,7 @@ def top_events(region: str, limit: int = 5, hours: int = WINDOW_HOURS) -> list[d
                 # 保证英文界面不会出现空标题。
                 out.append({
                     "title": e["title"], "summary": e["summary"],
+                    "generated_at": e["generated_at"],
                     "title_en": e["title_en"] or e["title"],
                     "summary_en": e["summary_en"] or e["summary"],
                     "articles": arts,
@@ -485,12 +587,22 @@ def paper_cutoff(days: int = PAPER_WINDOW_DAYS) -> str:
 def upsert_papers(papers: list[dict]) -> int:
     """按 id(DOI 哈希) 去重插入，返回新增条数。
 
-    用 INSERT OR IGNORE 而不是 REPLACE：已经翻译好的 title_zh 不能被后续抓取覆盖掉。
+    更新来源元数据，保留首次抓取时间；只有原标题改变时才清空已有译题。
     """
     init()
     n = 0
     with connect() as conn:
         for p in papers:
+            old = conn.execute("SELECT * FROM papers WHERE id=?", (p["id"],)).fetchone()
+            if old:
+                conn.execute(
+                    """UPDATE papers SET journal_id=?,journal_name=?,discipline=?,sci=?,
+                       title=?,doi=?,url=?,authors=?,abstract=?,published_at=?,
+                       title_zh=CASE WHEN title!=? THEN '' ELSE title_zh END WHERE id=?""",
+                    (p["journal_id"],p["journal_name"],p["discipline"],int(p["sci"]),
+                     p["title"],p["doi"],p["url"],p["authors"],p["abstract"] or old["abstract"],
+                     p["published_at"],p["title"],p["id"]))
+                continue
             cur = conn.execute(
                 """INSERT OR IGNORE INTO papers
                    (id, journal_id, journal_name, discipline, sci, title, doi, url,

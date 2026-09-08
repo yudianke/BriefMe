@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS articles (
     published_at TEXT NOT NULL,
     excerpt      TEXT DEFAULT '',
     fetched_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL DEFAULT '',
     -- 1 = 琐碎/花边新闻（名人八卦、体育花絮、猎奇趣闻等），供前端一键隐藏
     trivial      INTEGER DEFAULT 0
 );
@@ -126,6 +128,7 @@ CREATE TABLE IF NOT EXISTS article_categories (
 CREATE TABLE IF NOT EXISTS summaries (
     region       TEXT NOT NULL,
     category     TEXT NOT NULL,
+    invalidated_at TEXT NOT NULL DEFAULT '',
     date         TEXT NOT NULL,
     ai_text      TEXT NOT NULL,
     -- 英文版纪要：由 --en 把 ai_text 译过去，保证中英讲的是同一批事件
@@ -187,6 +190,13 @@ CREATE TABLE IF NOT EXISTS journal_metrics (
     h_index        INTEGER,
     works_count    INTEGER,
     refreshed_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS journal_fetch_state (
+    journal_id TEXT PRIMARY KEY,
+    last_attempt_at TEXT NOT NULL,
+    last_success_at TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT ''
 );
 
 -- AI 从候选里挑出的五篇。只存 paper_id，正文与链接渲染时现查，

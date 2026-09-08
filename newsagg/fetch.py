@@ -79,7 +79,8 @@ def clean_excerpt(raw: str, limit: int = 200, title: str = "") -> str:
     """
     if not raw:
         return ""
-    text = BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)[:limit].strip()
+    from .content import clean_news_excerpt
+    text = clean_news_excerpt(BeautifulSoup(raw, "html.parser").get_text(" ", strip=True))[:limit]
     if title:
         nt, ne = _norm(title), _norm(text)
         if ne and nt.startswith(ne):
@@ -341,7 +342,7 @@ def probe_overseas(timeout: float = 10.0) -> bool:
     return False
 
 
-def run(hours: int = 24, cn_only: bool = False, skip_probe: bool = False) -> None:
+def run(hours: int = 24, cn_only: bool = False, skip_probe: bool = False) -> bool:
     db.init()
     sources = load_sources()
 
@@ -406,6 +407,7 @@ def run(hours: int = 24, cn_only: bool = False, skip_probe: bool = False) -> Non
     print(f"总新增 {total_new} 条 -> {db.DB_PATH}")
     if total_junk:
         print(f"已滤除 {total_junk} 条非新闻页（行情/栏目/标签页，见 fetch.JUNK_TITLE_PATTERNS）")
+    return overseas_ok
 
 
 def dropped_report() -> str:

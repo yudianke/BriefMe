@@ -43,12 +43,13 @@ def main() -> None:
 
     print("=" * 54, f"\n[1/{total}] 抓取（窗口 {WINDOW_HOURS}h）")
     cn_only = "--cn-only" in sys.argv
-    fetch.run(hours=WINDOW_HOURS, cn_only=cn_only, skip_probe="--all" in sys.argv)
+    overseas_ok = fetch.run(hours=WINDOW_HOURS, cn_only=cn_only, skip_probe="--all" in sys.argv)
+    skip_journals = cn_only or overseas_ok is False
 
     # 学术期刊的**抓取**：不调用 AI，放在这里没有代价。
     # 它的 AI 环节（译题 + 五篇精选）刻意放到全部新闻步骤之后，见下方 journal_ai()。
-    if cn_only:
-        print("\n[学术期刊] --cn-only：Crossref 在境外，跳过")
+    if skip_journals:
+        print("\n[学术期刊] 本轮仅抓国内源，跳过境外期刊；可用 --all 强制尝试。")
     else:
         try:
             from newsagg import journals
@@ -66,7 +67,7 @@ def main() -> None:
         全部拿不到额度——实测过一次，正是这个顺序导致当天新闻侧一段纪要都没生成。
         新闻是主功能，论文是附加，所以让论文捡剩下的。
         """
-        if cn_only or no_ai or manual:
+        if skip_journals or no_ai or manual:
             return
         try:
             from newsagg import paperai

@@ -297,3 +297,5 @@ code { background: var(--chip); padding: 1px 6px; border-radius: 4px; font-size:
   .side-col { position: static; flex: none; margin-bottom: 14px; }
   .side-link { margin-top: 10px; }
 }
+/* Filtering must override layout rules such as .cat-card { display:flex }. */
+[hidden] { display: none !important; }

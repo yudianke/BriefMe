@@ -208,18 +208,22 @@ def _client(p: Provider):
     # direct=True 时 trust_env=False，绕过系统代理（校内网关）；否则尊重代理（公网 API）。
     http_client = httpx.Client(trust_env=not p.direct,
                                timeout=httpx.Timeout(90.0, connect=30.0))
-    if p.sdk == "anthropic":
-        try:
-            from anthropic import Anthropic
-        except ImportError as e:
-            raise RuntimeError("使用 claude 需要先装 anthropic：pip install anthropic") from e
-        return Anthropic(api_key=key, base_url=p.base_url,
-                         max_retries=0, http_client=http_client)
-    from openai import OpenAI
-    headers = {"x-portkey-api-key": key} if p.auth == "portkey" else None
-    # max_retries=0：限流(429)由我们自己按 retry-after 精确等待，避免 SDK 盲目退避。
-    return OpenAI(api_key=key, base_url=p.base_url, max_retries=0,
-                  default_headers=headers, http_client=http_client)
+    try:
+        if p.sdk == "anthropic":
+            try:
+                from anthropic import Anthropic
+            except ImportError as e:
+                raise RuntimeError("使用 claude 需要先装 anthropic：pip install anthropic") from e
+            return Anthropic(api_key=key, base_url=p.base_url,
+                             max_retries=0, http_client=http_client)
+        from openai import OpenAI
+        headers = {"x-portkey-api-key": key} if p.auth == "portkey" else None
+        # max_retries=0：限流(429)由我们自己按 retry-after 精确等待。
+        return OpenAI(api_key=key, base_url=p.base_url, max_retries=0,
+                      default_headers=headers, http_client=http_client)
+    except Exception:
+        http_client.close()
+        raise
 
 
 # 已确认不支持 response_format 的模型（被 400 拒过一次就记下来，不再重复试）。
@@ -501,64 +505,64 @@ def model_for(p: Provider, role: str) -> str:
     return p.models.get(role) or p.models.get("default") or next(iter(p.models.values()))
 
 
+# A depleted provider/model is skipped by later batches until its advertised reset.
+_DAILY_BLOCKED: dict[tuple[str, str], tuple[float, Exception]] = {}
+
+
 def complete(role: str, system: str, user: str, max_tokens: int = 1024,
              temperature: float = 0.3, json_out: bool = False) -> Result:
-    """按 provider 顺序尝试，返回第一个成功的结果；全失败则抛最后一个异常。
-
-    json_out=True 表示「这次要的是 JSON」，支持 JSON 模式的后端会带上
-    response_format 让 API 层保证语法合法。做成**显式形参**而不是按 role 猜：
-    summarize 用的也是 complete，但它要的是纯文本条目（「· 」开头），
-    按 role 猜迟早会把它误当成 JSON 调用。
-    """
     provs = available_providers()
     if not provs:
-        raise RuntimeError(
-            "没有可用的 AI provider。请在 pachong/.env 填入某个后端的 key，例如：\n"
-            "GROQ_API_KEY=gsk_...\n"
-            f"（当前尝试顺序 {provider_order()}，各自需要的环境变量见 ai.PROVIDERS）"
-        )
+        raise RuntimeError("没有可用的 AI provider，请检查项目 .env 配置。")
     last = None
     for name in provs:
         p = PROVIDERS[name]
-        client = _client(p)
-        for attempt in range(MAX_RL_RETRIES):
-            try:
-                mdl = model_for(p, role)
-                pace(mdl)   # 余量不足时等到配额重置，够就立即发
-                text, usage, fin = _call(client, p, role, system, user,
-                                         max_tokens, temperature, json_out)
-                tok = _total_tokens(usage)
-                if tok:
-                    _LAST_USAGE[mdl] = tok
-                    _record_usage(mdl, tok)
-                return Result(text=text, provider=name, model=mdl, usage=usage,
-                              finish_reason=fin)
-            except Exception as e:
-                # 后端不认 response_format：去掉这个参数原地重试一次。
-                # 放在最前面判断，否则会掉进下面的兜底分支被当成硬失败换 provider。
-                if json_out and _drop_json_mode(e, model_for(p, role)):
-                    continue
-                # 当日额度耗尽：等下去也不会恢复，直接换 provider 或放弃，
-                # 让已完成的部分照常渲染，而不是把用户晾在那儿等半小时。
-                if _is_rate_limit(e) and _is_daily_limit(e, name):
-                    w = _retry_after(e, default=0.0)
-                    hint = f"，约 {w / 60:.0f} 分钟后恢复" if w else ""
-                    print(f"  [当日额度用尽] {name} 今日 token 配额已耗尽"
-                          f"{_daily_usage(e)}{hint}。")
-                    print(f"      本轮跳过该 provider；已完成的部分会照常渲染。")
+        mdl = model_for(p, role)
+        blocked = _DAILY_BLOCKED.get((name, mdl))
+        if blocked and blocked[0] > time.monotonic():
+            last = blocked[1]
+            continue
+        _DAILY_BLOCKED.pop((name, mdl), None)
+        client = None
+        try:
+            client = _client(p)
+            for attempt in range(MAX_RL_RETRIES):
+                try:
+                    pace(mdl)
+                    text, usage, fin = _call(client, p, role, system, user,
+                                             max_tokens, temperature, json_out)
+                    tok = _total_tokens(usage)
+                    if tok:
+                        _LAST_USAGE[mdl] = tok
+                        _record_usage(mdl, tok)
+                    return Result(text=text, provider=name, model=mdl, usage=usage,
+                                  finish_reason=fin)
+                except Exception as e:
                     last = e
+                    if json_out and _drop_json_mode(e, mdl):
+                        continue
+                    if _is_rate_limit(e) and _is_daily_limit(e, name):
+                        wait = max(1.0, _retry_after(e, default=86400.0))
+                        _DAILY_BLOCKED[(name, mdl)] = (time.monotonic() + wait, e)
+                        print(f"  [当日额度用尽] {name}{_daily_usage(e)}，约 {wait / 60:.0f} 分钟后恢复；后续批次跳过该模型。")
+                        break
+                    if _is_rate_limit(e) and attempt < MAX_RL_RETRIES - 1:
+                        wait = min(_retry_after(e), MAX_RL_WAIT)
+                        print(f"  [限流] {name}，等待 {wait:.0f}s 后重试 ({attempt + 1}/{MAX_RL_RETRIES})…")
+                        time.sleep(wait)
+                        continue
+                    print(f"[provider {name} 失败] {type(e).__name__}: {e}")
                     break
-                # 每分钟限流：等几秒就恢复，按建议等待后重试同一个 provider
-                if _is_rate_limit(e) and attempt < MAX_RL_RETRIES - 1:
-                    w = min(_retry_after(e), MAX_RL_WAIT)
-                    print(f"  [限流] {name} 触发每分钟上限，等待 {w:.0f}s 后重试 "
-                          f"({attempt + 1}/{MAX_RL_RETRIES})…")
-                    time.sleep(w)
-                    continue
-                last = e
-                print(f"[provider {name} 失败] {type(e).__name__}: {e}")
-                break  # 换下一个 provider
-    raise last
+        except Exception as e:
+            last = e
+            print(f"[provider {name} 初始化失败] {type(e).__name__}: {e}")
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+    raise last or RuntimeError("所有 AI provider 均不可用")
 
 
 def _loads(s: str):
@@ -628,16 +632,46 @@ def _close_brackets(t: str) -> str | None:
     return head + "".join("}" if c == "{" else "]" for c in reversed(stack2))
 
 
+def _strip_trailing_commas(text: str) -> str:
+    """Remove commas before closing brackets only outside JSON strings."""
+    out = []
+    in_string = escaped = False
+    for i, char in enumerate(text):
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == ',':
+            following = i + 1
+            while following < len(text) and text[following] in ' \t\r\n':
+                following += 1
+            if following < len(text) and text[following] in '}]':
+                continue
+        out.append(char)
+    return ''.join(out)
+
+
 def _candidates(t: str):
     """依次产出「可能是合法 JSON」的候选串，从最保守到最激进。"""
-    yield t
+    candidates = [t]
     # 前后带解说文字时，取最外层的一对括号
     for open_c, close_c in (("{", "}"), ("[", "]")):
         i, j = t.find(open_c), t.rfind(close_c)
         if 0 <= i < j:
-            yield t[i:j + 1]
+            candidates.append(t[i:j + 1])
     # 尾随逗号：{"a":1,} / [1,2,]
-    yield re.sub(r",\s*([}\]])", r"", t)
+    for candidate in candidates:
+        yield candidate
+        cleaned = _strip_trailing_commas(candidate)
+        if cleaned != candidate:
+            yield cleaned
     # 截断在半路
     fixed = _close_brackets(t)
     if fixed:
@@ -646,7 +680,7 @@ def _candidates(t: str):
 
 def parse_json(text: str):
     """从可能带 ```json 围栏或多余文字的回复里抽出 JSON 对象/数组。"""
-    if not text:
+    if not isinstance(text, str) or not text:
         return None
     t = text.strip()
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.IGNORECASE).strip()
@@ -674,12 +708,26 @@ def parse_items(text: str, key: str = "items") -> list:
     return parse_items_detail(text, key)[0]
 
 
+def _valid_item(item) -> bool:
+    if not isinstance(item, dict):
+        return False
+    for key in ("id", "zh", "en", "title", "summary", "reason"):
+        if key in item and not isinstance(item[key], str):
+            return False
+    for key in ("ids", "categories"):
+        if key in item and (not isinstance(item[key], list)
+                            or any(not isinstance(v, str) for v in item[key])):
+            return False
+    return "uncertain" not in item or isinstance(item["uncertain"], bool)
+
+
 def parse_items_detail(text: str, key: str = "items") -> tuple[list, str]:
     """同 parse_items，但一并返回解析方式，供调用方如实归因。
 
     方式取值：
       "json"    整段 JSON 解析成功，条数就是模型给的条数；
       "salvage" 整段坏掉、靠逐条扫描抢救出来的，缺的那几条是**被解析吃掉的**；
+      "invalid_items" JSON 完整但部分条目字段类型错误，已过滤；
       "none"    什么都没救出来。
     区分前两者很有必要：都表现为「条数比送入的少」，但一个是模型少答了，
     一个是我们没解析出来，处理方向完全不同，日志混作一谈就查不下去了。
@@ -688,10 +736,12 @@ def parse_items_detail(text: str, key: str = "items") -> tuple[list, str]:
     if isinstance(data, dict):
         got = data.get(key)
         if isinstance(got, list) and got:
-            return got, "json"
+            valid = [item for item in got if _valid_item(item)]
+            return valid, "json" if len(valid) == len(got) else "invalid_items"
     elif isinstance(data, list) and data:
-        return data, "json"
-    if not text:
+        valid = [item for item in data if _valid_item(item)]
+        return valid, "json" if len(valid) == len(data) else "invalid_items"
+    if not isinstance(text, str) or not text:
         return [], "none"
     out = []
     for m in re.finditer(r"\{[^{}]*\}", text):
@@ -699,7 +749,7 @@ def parse_items_detail(text: str, key: str = "items") -> tuple[list, str]:
             obj = _loads(m.group(0))
         except json.JSONDecodeError:
             continue                          # 坏的只丢这一条
-        if isinstance(obj, dict):
+        if _valid_item(obj):
             out.append(obj)
     return out, ("salvage" if out else "none")
 
@@ -709,7 +759,8 @@ def short_id(item, key: str = "id") -> str:
 
     见 aa8c3e7：取第一个制表符之前的部分就能还原出短ID，不必丢掉这一条。
     """
-    return str((item or {}).get(key, "") or "").split("	", 1)[0].strip()
+    value = item.get(key, "") if isinstance(item, dict) else ""
+    return value.split("\t", 1)[0].strip() if isinstance(value, str) else ""
 
 
 def map_items(items: list, id_map: dict, value_key: str = "zh"):
@@ -722,7 +773,8 @@ def map_items(items: list, id_map: dict, value_key: str = "zh"):
     pairs, unmapped, empty = [], 0, 0
     for item in items:
         full = id_map.get(short_id(item))
-        val = (item.get(value_key) or "").strip()
+        raw = item.get(value_key) if isinstance(item, dict) else None
+        val = raw.strip() if isinstance(raw, str) else ""
         if not full:
             unmapped += 1
         elif not val:
@@ -747,8 +799,11 @@ def explain_shortfall(n_batch: int, ok: int, items: list, text: str, fin=None,
     parts = []
     if len(items) < n_batch:
         # 「模型少答了」和「JSON 坏了只抢救回这些」必须分开说，否则查不下去
-        parts.append(f"JSON 局部损坏，只抢救回 {len(items)} 条"
-                     if mode == "salvage" else f"模型只返回 {len(items)} 条")
+        if mode == "invalid_items":
+            parts.append(f"已过滤字段类型错误的条目，剩余 {len(items)} 条")
+        else:
+            parts.append(f"JSON 局部损坏，只抢救回 {len(items)} 条"
+                         if mode == "salvage" else f"模型只返回 {len(items)} 条")
     if unmapped:
         parts.append(f"{unmapped} 条 ID 对不上")
     if empty:
