@@ -3,6 +3,7 @@
 Run from the project root: python tools/verify_snapshot.py
 No network requests, credential reads or writes to data/news.db or output/.
 """
+import argparse
 import contextlib
 import hashlib
 import json
@@ -25,7 +26,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify():
+def verify(browser=False):
     source = db.DB_PATH
     before = digest(source)
     old_output = {p.relative_to(render.OUT).as_posix(): digest(p)
@@ -76,12 +77,22 @@ def verify():
                     counts_by_source = json.loads(card['data-counts'])
                     preview_sources = {li['data-source'] for li in card.select('li[data-source]')}
                     assert all(source in preview_sources for source, n in counts_by_source.items() if n), page.name
+            browser_result = None
+            if browser:
+                from newsagg.coverage import audit, expected_rows
+                news, papers = expected_rows(render.OUT)
+                browser_result = audit(render.OUT, news, papers)
+                assert news and papers, 'Real-data browser validation needs nonempty news and paper samples'
+                assert not browser_result['errors'], browser_result['errors']
+                browser_result.update(news=len(news), papers=len(papers))
             # A second render at the current date must also safely age out obsolete pages.
             with patch.object(db, 'datetime', datetime), patch.object(render, 'datetime', datetime):
                 render.render()
             result = dict(source_counts=counts, snapshot_at=snapshot.isoformat(),
                           snapshot_pages=len(pages), local_links_checked=links,
                           generic_excerpts_cleaned=dirty_before, quick_check='ok')
+            if browser_result is not None:
+                result['browser'] = browser_result
     assert digest(source) == before, 'Source database changed during validation'
     assert old_output == {p.relative_to(render.OUT).as_posix(): digest(p)
                           for p in render.OUT.rglob('*') if p.is_file()}, 'Real output changed'
@@ -90,4 +101,6 @@ def verify():
 
 
 if __name__ == '__main__':
-    verify()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--browser', action='store_true', help='Also check reachability, visibility and filters in a real browser')
+    verify(browser=parser.parse_args().browser)

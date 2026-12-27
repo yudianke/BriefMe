@@ -1,0 +1,42 @@
+{% if stats %}
+<div class="usage">
+  <h2>{{ m.t('Gemini 本机用量', 'Local Gemini usage') }}</h2>
+  <p class="meta">{{ stats.day }} · {{ m.t('按太平洋时间计日，含失败与重试', 'Pacific time, including retries and failed requests') }}</p>
+  <p class="usage-summary"><strong>{{ stats.used }}</strong> {{ m.t('次请求', 'requests') }}
+  {% if stats.cap is not none %}
+    · {{ m.t('本地日上限', 'Local daily cap') }} {{ stats.cap }}
+    · {{ m.t('本地剩余', 'Local allowance left') }} {{ [stats.cap-stats.used,0]|max }}
+  {% else %} · {{ m.t('未设置本地日上限', 'No local daily cap set') }}{% endif %}
+  {% if stats.rpm is not none %} · {{ stats.rpm }} RPM{% endif %}</p>
+  <p>{{ m.t('这里只统计升级后由本机发起的请求。免费层与实际项目余额请在 Google AI Studio 核对。', 'Only attempts from this installation since the upgrade are counted. Check your tier and project limits in Google AI Studio.') }}
+    <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener">{{ m.t('查看项目额度 ↗', 'Project limits ↗') }}</a></p>
+  <h3>{{ m.t('近七个配额日', 'Last seven quota days') }}</h3>
+  {% if stats.rows %}
+  {% for estimate in stats.costs %}
+  <p>{{ estimate.model }} · {{ m.t('按自设单价估算，仅计有用量数据的请求', 'Estimate at configured rates, reported usage only') }} · ${{ '%.4f'|format(estimate.usd) }}</p>
+  {% else %}
+  <p class="meta">{{ m.t('未配置费用估算，本站无法读取项目账单。', 'Estimates are disabled. This page cannot access billing records.') }}</p>
+  {% endfor %}
+  <div class="usage-scroll">
+    <table><thead><tr>
+    {% for zh,en in [('日期','Date'),('模型','Model'),('任务','Task'),('有输出 / 请求','Outputs / attempts'),('输入','Input'),('输出','Output'),('总 Token','Tokens'),('秒','Seconds')] %}
+    <th>{{ m.t(zh,en) }}</th>
+    {% endfor %}
+    </tr></thead><tbody>
+    {% for r in stats.rows %}
+    <tr><td>{{ r.quota_day }}</td><td>{{ r.model }}</td><td>{{ r.role }}</td><td>{{ r.successes }} / {{ r.requests }}</td>
+    {% for n in [r.inputs,r.outputs,r.tokens] %}<td>{{ '{:,}'.format(n) if n is not none else '—' }}</td>{% endfor %}
+    <td>{{ '%.1f'|format(r.seconds) if r.seconds is not none else '—' }}</td></tr>
+    {% endfor %}</tbody></table>
+  </div>
+  <p class="meta">{{ m.t('仅计接口上报的 Token。请求有输出不代表内容通过核验。', 'Only reported tokens are counted. Output may still fail content checks.') }}</p>
+  {% else %}<p>{{ m.t('暂无新请求。使用探索工具不消耗模型额度。', 'No recent requests. Explore uses no model quota.') }}</p>{% endif %}
+  <h3>{{ m.t('最近运行', 'Recent runs') }}</h3>
+  {% if stats.runs %}
+  <div class="usage-scroll"><table><thead><tr><th>{{ m.t('开始时间', 'Started') }}</th>
+  <th>{{ m.t('模式', 'Mode') }}</th><th>{{ m.t('渲染前耗时', 'Time before rendering') }}</th></tr></thead>
+  <tbody>{% for run in stats.runs %}<tr><td>{{ m.time_tag(run.started) }}</td>
+    <td>{{ run.mode }}</td><td>{{ run.elapsed }} s</td></tr>{% endfor %}</tbody></table></div>
+  {% else %}<p>{{ m.t('下一次运行后开始统计。', 'Run history begins with the next update.') }}</p>{% endif %}
+</div>
+{% endif %}

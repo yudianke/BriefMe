@@ -1,0 +1,83 @@
+/* Scoped to the historical reader, including inside the shared Explore page. */
+.story-reader { min-width: 0; overflow-wrap: anywhere; }
+.story-toolbar, .story-views, .story-byline {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+}
+.story-toolbar { margin: 16px 0 6px; }
+.story-toolbar label { font-size: 14px; font-weight: 600; }
+.story-toolbar select {
+  min-width: 0; max-width: 100%; flex: 1 1 320px; width: 0;
+  padding: 9px; border-radius: 8px; color: var(--fg); background: var(--card);
+  border: 1px solid var(--line); text-overflow: ellipsis; font: inherit;
+}
+.story-check { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.story-check input { accent-color: var(--accent); }
+.story-header { padding: 12px 0 4px; }
+.story-header p { margin: 4px 0; }
+#story-kicker { color: var(--accent); font-size: 13px; font-weight: 600; }
+#story-title { margin: 4px 0 10px; font-size: clamp(20px, 3vw, 26px); line-height: 1.35; }
+.story-reader .story-prior {
+  display: block; text-align: left; padding: 4px 0; background: transparent;
+  color: var(--link); font: inherit; border: 0; cursor: pointer;
+}
+.story-prior:hover { text-decoration: underline; }
+.story-views { gap: 18px; margin: 14px 0; border-bottom: 1px solid var(--line); }
+.story-reader .story-views button {
+  border: none; border-bottom: 2px solid transparent; padding: 8px 2px;
+  font: inherit; font-weight: 600; color: var(--muted); background: transparent;
+  cursor: pointer; border-radius: 0;
+}
+.story-reader .story-views button[aria-pressed="true"] {
+  border-color: var(--accent); color: var(--accent);
+}
+.story-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.story-column, .story-timeline {
+  margin: 0; padding: 18px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--card);
+}
+.story-reader h3 { margin: 0 0 10px; font-size: 16px; }
+.story-figures { font-size: 13px; margin: 4px 0 10px; color: var(--muted); }
+.story-phrases {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  font-size: 13px; color: var(--muted); margin: 0 0 10px;
+}
+.story-phrases:empty { display: none; }
+.story-phrases a { text-decoration: none; background: var(--chip); padding: 2px 8px; border-radius: 5px; }
+.story-phrases a:hover { text-decoration: underline; }
+.story-pair {
+  margin: 0 0 15px; padding: 10px 14px; border-left: 3px solid var(--accent);
+  background: var(--bg);
+}
+.story-pair small, .story-pair cite { display: block; color: var(--muted); font-size: 12px; font-style: normal; }
+.story-pair a { display: block; margin: 4px 0; text-decoration: none; font-weight: 600; }
+.story-pair a:hover { text-decoration: underline; }
+.story-column ul, .story-timeline { list-style: none; }
+.story-column ul { margin: 0; padding: 0; }
+.story-item { padding: 13px 0; border-top: 1px solid var(--line); }
+.story-item a { text-decoration: none; }
+.story-item a:hover { text-decoration: underline; }
+.story-item .t-alt { display: block; }
+.story-byline { margin-bottom: 4px; font-size: 12px; color: var(--muted); gap: 6px 10px; }
+.story-byline b { font-size: 13px; color: var(--fg); }
+.story-link, .story-match { border-radius: 5px; padding: 1px 6px; background: var(--chip); }
+.story-link { color: var(--link); }
+.story-new { color: var(--accent); font-weight: 600; }
+.story-timeline .story-item {
+  padding: 0 0 22px 20px; border: none; border-left: 1px solid var(--line);
+  position: relative; margin: 4px 0 0 6px;
+}
+.story-timeline .story-item::before {
+  content: ""; position: absolute; width: 9px; height: 9px; top: 6px; left: -5px;
+  border-radius: 50%; background: var(--accent);
+}
+.story-method { font-size: 13px; color: var(--muted); margin: 16px 0; }
+.story-method summary { cursor: pointer; }
+@media (max-width: 760px) {
+  .story-columns { grid-template-columns: minmax(0,1fr); }
+  .story-toolbar select { width: 100%; flex-basis: 100%; }
+  .story-column, .story-timeline { padding: 12px; }
+}
+@media print {
+  .story-toolbar, .story-method, .story-views { display: none; }
+  .story-item { break-inside: avoid; }
+}

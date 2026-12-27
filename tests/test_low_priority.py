@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from newsagg import ai, classify, db, events, manual, render
+from newsagg import coverage
 from newsagg.models import Article
 from tools import check_coverage
 
@@ -134,7 +135,7 @@ class CoverageEncodingTests(unittest.TestCase):
         stream = io.TextIOWrapper(buffer, encoding=encoding, errors='strict')
         try:
             with patch.object(check_coverage,'ROOT',root), \
-                 patch.object(db,'recent_articles',return_value=rows), \
+                 patch.object(coverage,'expected_rows',return_value=(rows,[])), \
                  contextlib.redirect_stdout(stream):
                 code = check_coverage.main()
             stream.flush()

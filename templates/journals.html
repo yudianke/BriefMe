@@ -22,8 +22,31 @@
     {{ m.srcbar(media, '期刊', 'Journals') }}
 
     <main class="region-main">
+    {% if journal_health %}
+    {% set h = journal_health %}
+    <section class="journal-health">
+      <div>
+        <h2>{{ m.t('最近抓取状态', 'Latest fetch status') }}</h2>
+        <a href="source-status.html">{{ m.t('逐刊查看 →', 'By journal →') }}</a>
+      </div>
+      <p>
+        <strong>{{ m.t('%d / %d 本完整抓取'|format(h.success, h.total),
+                       '%d of %d journals fetched in full'|format(h.success, h.total)) }}</strong>
+        {% for value, zh, en in [(h.partial,'部分完成','partial'), (h.error,'失败','failed'), (h.skipped,'已跳过','skipped'), (h.unknown,'无记录','unknown')] %}
+        {% if value %}<span>{{ m.t('%s %d'|format(zh, value), '%d %s'|format(value, en)) }}</span>{% endif %}
+        {% endfor %}
+      </p>
+      {% if h.papers %}
+      <p>{{ m.t('当前收录 %d 篇，其中 %d 篇暂无摘要（%.1f%%）。'|format(h.papers, h.missing_abstract, 100 * h.missing_abstract / h.papers),
+                'Of %d papers in this window, %d lack abstracts (%.1f%%).'|format(h.papers, h.missing_abstract, 100 * h.missing_abstract / h.papers)) }}</p>
+      {% endif %}
+    </section>
+    {% endif %}
     {# ---------- 两个五篇精选 ---------- #}
     {% if picks.sci or picks.ssci %}
+    <p class="jr-note" id="pickFilterNote">{{ m.t(
+      'SCI／SSCI 五篇精选始终显示完整榜单；期刊筛选仅影响下方按学科浏览。',
+      'Journal filters apply only to Browse by discipline below. The SCI/SSCI picks always show the complete lists.') }}</p>
     <div class="pick-cols">
       {% for pool, label, label_en in [('sci', 'SCI 五篇精选', 'SCI · Five Picks'),
                                        ('ssci', 'SSCI 五篇精选', 'SSCI · Five Picks')] %}
@@ -34,16 +57,18 @@
                                         'past %d days'|format(pick_days)) }}</span></h2>
         <ol class="pick-list">
           {% for p in picks[pool] %}
-          <li class="pick-item">
+          <li class="pick-item" data-reader-url>
             <a class="t-main" href="{{ p.url }}" target="_blank" rel="noopener">{{ p.title }}</a>
             {% if p.title_zh %}<span class="t-alt i18n-zh">{{ p.title_zh }}</span>{% endif %}
-            <p class="pick-reason">{{ p.reason }}</p>
+            <p class="pick-reason">{{ m.t(p.reason, p.reason_en or p.reason) }}</p>
             <p class="pick-meta">
               <span class="jr-badge">{{ m.t(p.journal_name, p.journal_name_en) }}</span>
               {# title 里只能放纯文本：m.t() 会输出 <span>，塞进属性会把属性撑破 #}
               {% if p.mean_citedness %}<span class="jr-cite" title="{{ cite_tip }}"
                 >{{ m.t('篇均被引', 'cited') }} {{ '%.1f'|format(p.mean_citedness) }}</span>{% endif %}
               <span class="jr-doi">{{ p.doi }}</span>
+              {% if not p.abstract %}<span class="title-only">{{ m.t('仅标题', 'Title only') }}</span>{% endif %}
+              {{ m.reader_actions() }}
             </p>
           </li>
           {% endfor %}
@@ -53,12 +78,9 @@
       {% endfor %}
     </div>
     <p class="jr-note">{{ m.t(
-      '精选由 AI 从上表候选中挑选，理由只复述标题与摘要；约七成条目出版商未提供摘要，'
-      '这类只能依标题判断。请点开原文核对。期刊指标与链接由程序直接输出，不经模型。',
-      'Picks are chosen by AI from the candidates above; the stated reason only restates the '
-      'title and abstract. Roughly 70% of records carry no publisher abstract, so those are '
-      'judged on the title alone — open the original to verify. Journal metrics and links are '
-      'emitted directly, not by the model.') }}</p>
+      'AI 根据标题和可用摘要挑选论文。缺少摘要时仅依据标题，请点开原文核对。期刊指标和链接来自原始数据。',
+      'AI selects papers from their titles and available abstracts. Check title-only picks against the original paper. '
+      'Journal metrics and links come from the source data.') }}</p>
     {% endif %}
 
     {# ---------- 学科网格 ---------- #}
@@ -71,13 +93,13 @@
            class="count">{{ c.count }}</span></a>
         <ul class="titles">
           {% for p in c.papers %}
-          <li data-source="{{ p.journal_id }}"{% if loop.index0 >= 6 %} hidden{% endif %}>
+          <li data-reader-url data-source="{{ p.journal_id }}"{% if loop.index0 >= 6 %} hidden{% endif %}>
             <div class="t">
               <a class="t-main" href="{{ p.url }}" target="_blank" rel="noopener">{{ p.title }}</a>
               {% if p.title_zh %}<span class="t-alt i18n-zh">{{ p.title_zh }}</span>{% endif %}
             </div>
             <span class="src"><span class="jr-badge">{{ m.t(p.journal_name, p.journal_name_en) }}</span>
-              · {{ m.time_tag(p.published_at) }}</span>
+              · {{ m.time_tag(p.published_at) }}{{ m.reader_actions() }}</span>
           </li>
           {% endfor %}
         </ul>
@@ -90,7 +112,7 @@
     <p class="empty">{{ m.t('暂无论文。运行 python run.py 抓取。',
                             'No papers yet — run python run.py to fetch.') }}</p>
     {% endif %}
-    <p class="empty" id="allHidden" hidden>{{
+    <p class="empty" id="allHidden" role="status" aria-live="polite" hidden>{{
       m.t('已取消勾选全部期刊。', 'All journals are unchecked.') }}</p>
     </main>
   </div>
@@ -98,5 +120,6 @@
   <script src="i18n.js"></script>
   <script src="localtime.js"></script>
   <script src="srcfilter.js"></script>
+  <script src="reader.js"></script>
 </body>
 </html>

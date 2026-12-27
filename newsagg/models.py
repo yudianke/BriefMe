@@ -9,7 +9,7 @@ WINDOW_HOURS = 48
 
 # 地区维度（由新闻源决定）
 REGIONS = {"china": "国内", "world": "国外"}
-REGION_NAV = {"china": "中国新闻", "world": "国际新闻"}
+REGION_NAV = {"china": "国内媒体关注", "world": "海外媒体关注"}
 
 # 主题分类（由 AI 判定，一篇 1-2 类，只能用这里的值）
 CATEGORIES = [
@@ -29,7 +29,7 @@ CATEGORIES_EN = {
     "科学": "Science", "医疗": "Health", "文化": "Culture",
 }
 REGIONS_EN = {"china": "China", "world": "World"}
-REGION_NAV_EN = {"china": "China News", "world": "World News"}
+REGION_NAV_EN = {"china": "Chinese media", "world": "Overseas media"}
 
 # 个别源出稿频率远低于日报，默认窗口下页面上只有个位数条目。
 # 这里按源单独放宽**展示与 AI 输入**的窗口（见 db._window_sql）；只会放宽，不会收紧。
@@ -137,6 +137,24 @@ CREATE TABLE IF NOT EXISTS summaries (
     PRIMARY KEY (region, category, date)
 );
 
+-- Line numbers refer to nonempty Chinese lines in this exact edition.
+CREATE TABLE IF NOT EXISTS summary_evidence (
+    region TEXT NOT NULL, category TEXT NOT NULL, generated_at TEXT NOT NULL,
+    line_no INTEGER NOT NULL, article_id TEXT NOT NULL,
+    PRIMARY KEY(region,category,generated_at,line_no,article_id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_requests (
+    id INTEGER PRIMARY KEY, started REAL NOT NULL, quota_day TEXT NOT NULL,
+    provider TEXT NOT NULL, model TEXT NOT NULL, role TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'started', duration REAL,
+    tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ai_day ON ai_requests(provider,quota_day,started);
+CREATE TABLE IF NOT EXISTS brief_runs (
+    started REAL PRIMARY KEY, mode TEXT NOT NULL, elapsed REAL NOT NULL
+);
+
 -- Top5 事件（按事件而非单篇文章聚合）
 CREATE TABLE IF NOT EXISTS events (
     id           TEXT PRIMARY KEY,
@@ -198,6 +216,31 @@ CREATE TABLE IF NOT EXISTS journal_fetch_state (
     last_success_at TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS event_build_state (
+    region TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    date TEXT NOT NULL,
+    generated_at TEXT NOT NULL,
+    event_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fetch_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    fetched_count INTEGER,
+    inserted_count INTEGER,
+    window_count INTEGER NOT NULL,
+    raw_count INTEGER,
+    expected_count INTEGER,
+    details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_fetch_runs_source ON fetch_runs(kind,source_id,id);
 
 -- AI 从候选里挑出的五篇。只存 paper_id，正文与链接渲染时现查，
 -- 保证页面上的 DOI 一定指向库里真实存在的那篇。

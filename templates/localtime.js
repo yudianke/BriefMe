@@ -14,31 +14,37 @@
     return en ? (days + (days > 1 ? " days ago" : " day ago")) : (days + " 天前");
   }
 
-  function local(d, en) {
-    return d.toLocaleString(en ? "en-US" : "zh-CN", {
-      month: "numeric", day: "numeric",
-      hour: "2-digit", minute: "2-digit"
+  // 首次显示、恢复前台和每分钟检查。长列表只改真正变化的标签。
+  var previous = new WeakMap();
+  function refresh() {
+    if (document.hidden) return;
+    var now = Date.now();
+    var lang = window.NA ? NA.lang() : "zh";
+    var format = new Intl.DateTimeFormat(lang === "en" ? "en-US" : "zh-CN", {
+      year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
+    });
+    var zone = format.resolvedOptions().timeZone;
+    document.querySelectorAll("time.ts[data-utc]").forEach(function (el) {
+      var raw = el.getAttribute("data-utc");
+      var old = previous.get(el) || {};
+      var date = old.raw === raw ? old.date : new Date(raw);
+      if (isNaN(date)) return;
+      var zh = rel(date, now, false);
+      if (old.zh !== zh) {
+        if (window.NA) NA.setText(el, zh, rel(date, now, true));
+        else el.textContent = zh;
+      }
+      if (old.raw !== raw || old.lang !== lang || old.zone !== zone) {
+        el.setAttribute("datetime", date.toISOString());
+        el.title = format.format(date);
+      }
+      previous.set(el, {raw: raw, date: date, lang: lang, zone: zone, zh: zh});
     });
   }
-
-  var now = new Date();
-  var els = [];
-  document.querySelectorAll("time.ts[data-utc]").forEach(function (el) {
-    var d = new Date(el.getAttribute("data-utc"));
-    if (isNaN(d)) { el.textContent = ""; return; }
-    if (window.NA) {
-      NA.setText(el, rel(d, now, false), rel(d, now, true));   // 列表里显示相对时间
-    } else {
-      el.textContent = rel(d, now, false);
-    }
-    el.setAttribute("datetime", d.toISOString());
-    els.push([el, d]);
-  });
-
-  function paintTitles(lang) {
-    var en = lang === "en";
-    els.forEach(function (p) { p[0].title = local(p[1], en); });   // 悬停显示当地绝对时间
-  }
-  paintTitles(window.NA ? NA.lang() : "zh");
-  if (window.NA) NA.onChange(paintTitles);
+  window.BriefTime = {refresh: refresh};
+  refresh();
+  if (window.NA) NA.onChange(refresh);
+  window.addEventListener("pageshow", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  window.setInterval(refresh, 60000);
 })();

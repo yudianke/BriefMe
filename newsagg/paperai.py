@@ -6,9 +6,13 @@ translate.py / classify.py / events.py / summarize.py 只查 articles，
 """
 from __future__ import annotations
 
+import json
+import re
+
 from . import db
-from .ai import (complete, dump_bad, explain_shortfall, is_daily_limit,
-                 map_items, parse_items, parse_items_detail)
+from .ai import complete, dump_bad
+from .quality import batch_schema, response_blocked, safe_pick_reason
+from .translation_batches import translate_titles
 
 # ---------- 标题翻译 ----------
 
@@ -26,66 +30,28 @@ _T_SYSTEM = (
     "你是学术论文标题翻译。把每条英文论文标题翻译成准确的中文标题。\n"
     "要求：保留学科术语的通行中文译法；人名、基因名、模型名、数据集名等专有名词"
     "若无公认译名就保留英文原文；不加评论、不扩写、不加书名号；"
-    "冒号分隔的主副标题结构保持不变。\n"
+    "冒号分隔的主副标题结构保持不变。保留数字和单位，1 billion 为10亿。\n"
     '严格只输出 JSON：{"items":[{"id":"短ID","zh":"中文标题"}]}'
 )
 
 
-def translate_papers(limit: int | None = TRANSLATE_PER_RUN) -> int:
+def translate_papers(limit: int | None = TRANSLATE_PER_RUN, *, reports=None) -> int:
     """翻译论文标题。返回本轮完成条数。
 
     limit=None 表示**一次把积压全部翻完**（`--translate-all` 走这条路），
     只在撞上当日额度上限时中止。日常流水线仍用 TRANSLATE_PER_RUN 节流，
     免得论文把新闻的额度挤掉。
     """
-    total = db.papers_untranslated_count()
-    if not total:
-        print("  论文标题：无待翻译。")
-        return 0
-    rows = db.papers_untranslated(total if limit is None else limit)
-    done = 0
-    for i in range(0, len(rows), BATCH):
-        batch = rows[i:i + BATCH]
-        id_map = {r["id"][:12]: r["id"] for r in batch}
-        listing = "\n".join(f"{r['id'][:12]}\t{r['title']}" for r in batch)
+    def request(listing):
         user = f"把下面每行「短ID<tab>英文论文标题」翻译为中文：\n{listing}"
-        try:
-            text = complete("translate", _T_SYSTEM, user,
-                            max_tokens=MAX_TOK, temperature=0, json_out=True).text
-        except Exception as e:
-            # 日额度耗尽时后面每一批都会同样失败，接着循环只是刷屏
-            if is_daily_limit(e):
-                print(f"    论文翻译因当日额度耗尽中止，已完成 {done} 条，明日续。")
-                break
-            print(f"    [论文翻译批 {i // BATCH + 1} 失败] {type(e).__name__}: {e}")
-            continue
-        items, mode = parse_items_detail(text)
-        pairs, unmapped, empty = map_items(items, id_map, "zh")   # 容忍整行回显
-        ok = set()
-        for full, zh in pairs:
-            db.set_paper_title_zh(full, zh)
-            ok.add(full)
-        done += len(ok)
-        # 过去这里逐批完全没有日志，整批丢失只体现为总数偏少，查不出在哪批。
-        # 归因用与 translate 完全相同的实现，避免一边修了另一边还在打错。
-        if len(ok) < len(batch):
-            path = dump_bad("paper", f"b{i // BATCH + 1}", text) if not items else None
-            why = explain_shortfall(len(batch), len(ok), items, text, None,
-                                    unmapped, empty, len(pairs) - len(ok), mode)
-            if path:
-                why += f"，原文见 {path}"
-            print(f"    [论文翻译批 {i // BATCH + 1}] {len(ok)}/{len(batch)} 条"
-                  f" —— {len(batch) - len(ok)} 条未落库：{why}")
-    left = db.papers_untranslated_count()
-    if left:
-        # 让积压可见：否则用户只会看到「翻译了 300 条」，不知道还差多少轮
-        tail = ("（额度耗尽，明日续）" if limit is None
-                else f"约再跑 {-(-left // max(limit, 1))} 轮补齐；"
-                     f"想一次翻完用 python -m newsagg.paperai --translate-all")
-        print(f"  论文标题翻译 {done}/{total} 条，剩余 {left} 条，{tail}")
-    else:
-        print(f"  论文标题翻译 {done} 条，已全部补齐。")
-    return done
+        return complete("translate", _T_SYSTEM, user, max_tokens=MAX_TOK,
+                        temperature=0, json_out=True, schema=batch_schema("zh"))
+
+    total = db.papers_untranslated_count()
+    rows = db.papers_untranslated(total if limit is None else limit) if total else []
+    return translate_titles(rows, label="论文译题", batch_size=BATCH, request=request,
+                            save=db.set_paper_title_zh, pending=total, reports=reports,
+                            on_bad=lambda n, text: dump_bad("paper", f"b{n}", text))
 
 
 # ---------- SCI / SSCI 五篇精选 ----------
@@ -106,7 +72,8 @@ _P_SYSTEM = (
     "  3) 学科分散——尽量不要 5 篇都来自同一本刊或同一个方向。\n"
     "\n"
     "**每篇写一句不超过 45 字的推荐理由，只能复述标题和摘要里已有的信息。**\n"
-    "材料里约七成条目只有标题没有摘要，对这些只需用中文把标题的主张说清楚即可，"
+    "仅有标题而无摘要时，只需用中文把标题的主张说清楚即可。"
+    "保留单位、数量级及不等号含义，1 billion 为10亿。"
     "**不许补充研究方法、样本量、数据、结论数字、作者单位等任何未写明的内容**——"
     "补出来的都是假的。不要写「意义重大」「值得关注」这类空话。\n"
     "\n"
@@ -126,6 +93,27 @@ def _candidate_block(rows: list) -> str:
     return "\n".join(lines)
 
 
+def _complete_picks(result) -> list:
+    """A truncated or salvaged reply must not replace the previous five."""
+    if (response_blocked(result)
+            or getattr(result, "finish_reason", None) in {"length", "max_tokens"}):
+        return []
+    text = (result.text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    try:
+        data = json.loads(text, strict=False)
+    except ValueError:
+        return []
+    picks = data.get("picks") if isinstance(data, dict) else data
+    if not isinstance(picks, list) or len(picks) != 5:
+        return []
+    if not all(isinstance(p, dict)
+               and all(isinstance(p.get(k), str) and p[k].strip() for k in ("id", "reason"))
+               for p in picks):
+        return []
+    return picks
+
+
 def pick(pool: str, force: bool = False) -> int:
     """为一个池选出五篇。返回写入条数（0 表示跳过或失败，此时保留上一版）。"""
     label, sci = POOLS[pool]
@@ -138,36 +126,39 @@ def pick(pool: str, force: bool = False) -> int:
         print(f"  {label} 精选：候选只有 {len(rows)} 篇，不足 5 篇，跳过。")
         return 0
 
-    id_map = {r["id"][:12]: r["id"] for r in rows}
+    id_map = {r["id"][:12]: r for r in rows}
     n_no_abs = sum(1 for r in rows if not r["abstract"])
     user = (f"以下是最近 {db.PAPER_PICK_DAYS} 天的候选论文，共 {len(rows)} 篇，"
             f"其中 {n_no_abs} 篇**只有标题、没有摘要**。\n\n"
             + _candidate_block(rows)
             + "\n\n请选出 5 篇并给出推荐理由。")
     try:
-        text = complete("summarize", _P_SYSTEM, user, max_tokens=PICK_MAX_TOK,
-                        temperature=0.2, json_out=True).text
+        result = complete("summarize", _P_SYSTEM, user, max_tokens=PICK_MAX_TOK,
+                          temperature=0.2, json_out=True,
+                          schema=batch_schema("reason", key="picks"))
     except Exception as e:
         print(f"  [{label} 精选失败] {type(e).__name__}: {e}")
         return 0
 
-    raw = parse_items(text, "picks")
+    raw = _complete_picks(result)
     if not raw:
-        path = dump_bad("pick", label, text)
-        print(f"  [{label} 精选无结果]，模型输出 {len(text)} 字符"
+        text = result.text or ""
+        path = None if response_blocked(result) else dump_bad("pick", label, text)
+        print(f"  [{label} 精选不完整] 保留上一份，模型输出 {len(text)} 字符"
               f"{('，原文见 ' + path) if path else ''}")
         return 0
     picks, bad = [], []
     for p in raw:
         sid = str(p.get("id", "")).strip()
-        full = id_map.get(sid)
-        reason = (p.get("reason") or "").strip()
-        if not full:
+        row = id_map.get(sid)
+        if row is None:
             bad.append(sid)          # 模型编了一个不存在的 id
             continue
+        full = row["id"]
         if any(x["paper_id"] == full for x in picks):
             continue                 # 同一篇挑了两次
-        picks.append({"paper_id": full, "reason": reason[:60]})
+        reason = safe_pick_reason(row["title"], row["abstract"], p["reason"])
+        picks.append({"paper_id": full, "reason": reason})
 
     # 只要出现杜撰的 id 就整批作废：宁可页面上留着昨天那五篇，
     # 也不要展示一条指向不存在论文的推荐。同 events.py 的处理。
@@ -176,11 +167,10 @@ def pick(pool: str, force: bool = False) -> int:
               f"（{', '.join(bad[:3])}…），保留上一份。")
         return 0
     if len(picks) < 5:
-        print(f"  [{label} 精选作废] 只解析出 {len(picks)} 篇，保留上一份。"
-              f"原文：{text[:100]!r}")
+        print(f"  [{label} 精选作废] 只解析出 {len(picks)} 篇，保留上一份。")
         return 0
 
-    db.save_picks(pool, picks[:5])
+    db.save_picks(pool, picks)
     print(f"  {label} 精选已生成（候选 {len(rows)} 篇 -> 5 篇）")
     return 5
 

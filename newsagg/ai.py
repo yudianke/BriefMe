@@ -1,22 +1,19 @@
-"""AI 层：provider-agnostic（多后端可插拔），当前默认走 Groq。
+"""Provider routing and bounded AI calls.
 
-设计：所有后端都用 OpenAI 兼容接口（openai SDK）。新增一个后端只需在 PROVIDERS
-里加一条（base_url / key 环境变量 / 模型名 / 鉴权方式），无需改业务代码。
-调用方只用 complete(role, ...)，由本模块按 provider_order() 依次尝试（可做 fallback）。
-
-已内置：groq（默认）、portkey（NYU 网关，需 VPN）。
-待加：gemini / cerebras / siliconflow —— 都是 OpenAI 兼容，照抄一条即可。
-
-.env 里放对应的 key（如 GROQ_API_KEY）。绝不打印 key。
+Gemini keys stay on Gemini unless the user opts into multi-provider routing.
+Local counters include every outbound attempt, even failed requests.
 """
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import db, meter
 
 _ENV = Path(__file__).resolve().parent.parent / ".env"
 
@@ -53,7 +50,7 @@ class Provider:
 
 
 # 业务角色（各 provider 可为不同角色配不同模型；缺失则回退 "default"）
-ROLES = ("classify", "translate", "summarize", "events", "default")
+ROLES = ("classify", "translate", "summarize", "events", "compare", "default")
 
 # —— 后端注册表：加新 provider 只改这里 ——
 PROVIDERS: dict[str, Provider] = {
@@ -119,7 +116,7 @@ PROVIDERS: dict[str, Provider] = {
         name="openai",
         base_url="https://api.openai.com/v1",
         api_key_env="OPENAI_API_KEY",
-        models={"default": "gpt-4o-mini", "summarize": "gpt-4o", "events": "gpt-4o"},
+        models={"default": "gpt-6-luna"}, json_mode=True,
     ),
     "gemini": Provider(
         name="gemini",
@@ -191,6 +188,14 @@ def load_env() -> None:
 
 
 def provider_order() -> list[str]:
+    # A free-tier Gemini workflow must never silently fail over to a paid key.
+    if meter.gemini_only():
+        return ["gemini"]
+    policy = os.environ.get("BRIEFME_GEMINI_ONLY", "auto").strip().lower()
+    if policy not in {"0", "1", "auto"}:
+        raise ValueError("BRIEFME_GEMINI_ONLY 只支持 auto、1 或 0")
+    if policy == "1" or (policy == "auto" and os.environ.get("GEMINI_API_KEY")):
+        return ["gemini"]
     env = os.environ.get("AI_PROVIDERS")
     order = [p.strip() for p in env.split(",")] if env else DEFAULT_ORDER
     return [p for p in order if p in PROVIDERS]
@@ -228,10 +233,17 @@ def _client(p: Provider):
 
 # 已确认不支持 response_format 的模型（被 400 拒过一次就记下来，不再重复试）。
 _NO_JSON_MODE: set[str] = set()
+_NO_SCHEMA: set[tuple[str, str]] = set()
+
+
+def _accepts_schema(p: Provider, model: str) -> bool:
+    return (p.name in {"gemini", "openai"} and p.json_mode and
+            (p.name, model) not in _NO_SCHEMA and model not in _NO_JSON_MODE)
+
 
 
 def _call(client, p: Provider, role: str, system: str, user: str,
-          max_tokens: int, temperature: float, json_out: bool = False):
+          max_tokens: int, temperature: float, json_out: bool = False, schema: dict | None = None):
     """按 provider 的 SDK 类型发一次请求，统一返回 (文本, usage, finish_reason)。"""
     model = model_for(p, role)
     if p.sdk == "anthropic":
@@ -242,18 +254,25 @@ def _call(client, p: Provider, role: str, system: str, user: str,
         text = "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
         # Anthropic 没有 response_format，json_out 对它只能是提示词约束
         return text, getattr(r, "usage", None), getattr(r, "stop_reason", None)
-    kw = {}
-    if json_out and p.json_mode and model not in _NO_JSON_MODE:
+    kw = ({"max_completion_tokens": max_tokens, "reasoning_effort": "low"}
+          if p.name == "openai" and model.startswith(("gpt-5", "gpt-6"))
+          else {"max_tokens": max_tokens, "temperature": temperature})
+    if schema and _accepts_schema(p, model):
+        kw["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": "briefme_" + role, "strict": True, "schema": schema}}
+    elif json_out and p.json_mode and model not in _NO_JSON_MODE:
         kw["response_format"] = {"type": "json_object"}
     # extra_body 按模型取：同一 provider 下不同模型支持的参数不同（见 Provider.extra）
     raw = client.chat.completions.with_raw_response.create(
-        model=model, max_tokens=max_tokens, temperature=temperature,
+        model=model,
         messages=[{"role": "system", "content": system},
                   {"role": "user", "content": user}],
         extra_body=p.extra.get(model) or None, **kw)
     _note_headers(model, raw.headers)   # 记录该模型余量，供下次调用前动态节流
     r = raw.parse()
     ch = r.choices[0]
+    if getattr(ch.message, "refusal", None) or getattr(ch, "finish_reason", None) == "content_filter":
+        return "", getattr(r, "usage", None), "refusal"
     return ((ch.message.content or ""), getattr(r, "usage", None),
             getattr(ch, "finish_reason", None))
 
@@ -440,6 +459,8 @@ def _daily_re_for(provider: str | None) -> "re.Pattern":
 
 def _is_daily_limit(e, provider: str | None = None) -> bool:
     """按 provider 的模式判断。provider=None 表示拿不到上下文，见 is_daily_limit。"""
+    if isinstance(e, meter.BudgetReached):
+        return True
     text = str(e)
     if _MINUTE_RE.search(text):
         return False                      # 每分钟限流：等几秒就好，绝不是日额度
@@ -465,6 +486,11 @@ def is_daily_limit(e) -> bool:
     return _is_rate_limit(e) and _is_daily_limit(e)
 
 
+def limit_reason(error: Exception) -> str:
+    """Keep local request caps distinct from an exhausted cloud quota."""
+    return str(error) if isinstance(error, meter.BudgetReached) else "接口当日额度已用尽。"
+
+
 def _daily_usage(e) -> str:
     """从 429 文案里提取「已用/总额」，让用户看得见自己烧到哪了。"""
     m = _USAGE_RE.search(str(e))
@@ -487,7 +513,7 @@ def _retry_after(e, default: float = 20.0) -> float:
             return float(ra) + 1.0
     except Exception:
         pass
-    m = re.search(r"try again in ([\dhms.]+)", str(e))
+    m = re.search(r"(?:try again in |retry in |retryDelay['\": ]+)([\dhms.]+)", str(e), re.I)
     if m:
         secs = _parse_reset(m.group(1))
         if secs > 0:
@@ -495,14 +521,66 @@ def _retry_after(e, default: float = 20.0) -> float:
     return default
 
 
-MAX_RL_RETRIES = 6   # 单次调用遇「每分钟限流」最多等待重试次数
+MAX_RL_RETRIES = 6   # 每个 provider 的总尝试次数上限，含首次请求
 MAX_RL_WAIT = 75.0   # 单次等待上限（秒）。每分钟配额最多 60 秒就回满，
                      # 建议值若远大于此，说明撞的其实不是分钟级限额，别傻等。
+RETRY_503_DELAYS = (5, 15, 30)
+COOLDOWN_503 = 60
+# 同一模型跨批次、跨任务累计连续 503 次数和最后一次失败的时间。
+_BUSY: dict[tuple[str, str], tuple[int, float]] = {}
+
+
+def _wait_after_503(key: tuple[str, str], retry: int) -> None:
+    """连续四次 503 后，下一次实际调用前只等满一分钟，不叠加重试等待。"""
+    count, last = _BUSY.get(key, (0, 0.0))
+    name, model = key
+    if count > len(RETRY_503_DELAYS):
+        wait = last + COOLDOWN_503 - time.monotonic()
+        if wait > 0:
+            meter.check_retry_budget(name)
+            print(f"  [连续 {count} 次 503] {name}/{model}，暂停 {wait:.0f}s 后继续。")
+            time.sleep(wait)
+        _BUSY.pop(key, None)
+    elif count and retry:
+        meter.check_retry_budget(name)
+        wait = RETRY_503_DELAYS[retry - 1]
+        print(f"  [503 服务繁忙] {name}/{model}，等待 {wait}s 后重试 ({retry}/{len(RETRY_503_DELAYS)})…")
+        time.sleep(wait)
 
 
 def model_for(p: Provider, role: str) -> str:
     """按角色取模型；未单独配置的角色回退到 default（再回退到任意一个）。"""
-    return p.models.get(role) or p.models.get("default") or next(iter(p.models.values()))
+    override = os.getenv(f"BRIEFME_{p.name.upper()}_{role.upper()}_MODEL", "").strip()
+    default = os.getenv(f"BRIEFME_{p.name.upper()}_MODEL", "").strip()
+    return override or default or p.models.get(role) or p.models.get("default") or next(iter(p.models.values()))
+
+
+def model_signature(role: str) -> str:
+    """Never load credentials for a local-only cache lookup."""
+    order = provider_order()
+    names = [n for n in order if os.getenv(PROVIDERS[n].api_key_env)] or order
+    return ",".join(f"{n}/{model_for(PROVIDERS[n],role)}" for n in names)
+
+
+def _metered_call(client, p, role, system, user, max_tokens, temperature, json_out, schema):
+    model = model_for(p, role)
+    try:
+        attempt = meter.reserve(p.name, model, role)
+    except sqlite3.OperationalError as exc:
+        if "no such table: ai_requests" not in str(exc):
+            raise
+        db.init()  # Also support standalone modules on an older database.
+        attempt = meter.reserve(p.name, model, role)
+    try:
+        result = _call(client, p, role, system, user, max_tokens, temperature, json_out, schema)
+    except Exception as exc:
+        daily = _is_rate_limit(exc) and _is_daily_limit(exc, p.name)
+        meter.finish(attempt, "daily_limit" if daily else str(getattr(exc, "status_code", None) or "error"))
+        raise
+    text, usage, finish = result
+    status = finish if finish in {"length", "max_tokens", "refusal"} else ("ok" if text.strip() else "empty")
+    meter.finish(attempt, status, usage, _total_tokens(usage) if usage is not None else None)
+    return result
 
 
 # A depleted provider/model is skipped by later batches until its advertised reset.
@@ -510,27 +588,39 @@ _DAILY_BLOCKED: dict[tuple[str, str], tuple[float, Exception]] = {}
 
 
 def complete(role: str, system: str, user: str, max_tokens: int = 1024,
-             temperature: float = 0.3, json_out: bool = False) -> Result:
+             temperature: float = 0.3, json_out: bool = False, schema: dict | None = None,
+             *, provider: str | None = None, attempts: int = MAX_RL_RETRIES) -> Result:
     provs = available_providers()
+    if provider:
+        provs = [name for name in provs if name == provider]
+    if not 1 <= attempts <= MAX_RL_RETRIES:
+        raise ValueError("attempts 超出允许范围")
     if not provs:
         raise RuntimeError("没有可用的 AI provider，请检查项目 .env 配置。")
     last = None
+    attempted = False
     for name in provs:
         p = PROVIDERS[name]
         mdl = model_for(p, role)
-        blocked = _DAILY_BLOCKED.get((name, mdl))
+        key = (name, mdl)
+        blocked = _DAILY_BLOCKED.get(key)
         if blocked and blocked[0] > time.monotonic():
-            last = blocked[1]
+            # The cached 429 belongs to an earlier call. A fallback may still be available.
+            last = meter.BudgetReached(f"{name}/{mdl} 当日额度已用尽{_daily_usage(blocked[1])}。")
+            last.attempted = attempted
             continue
-        _DAILY_BLOCKED.pop((name, mdl), None)
+        _DAILY_BLOCKED.pop(key, None)
         client = None
+        retries_503 = 0
         try:
             client = _client(p)
-            for attempt in range(MAX_RL_RETRIES):
+            for attempt in range(attempts):
                 try:
+                    _wait_after_503(key, retries_503)
                     pace(mdl)
-                    text, usage, fin = _call(client, p, role, system, user,
-                                             max_tokens, temperature, json_out)
+                    text, usage, fin = _metered_call(client, p, role, system, user,
+                                                    max_tokens, temperature, json_out or bool(schema), schema)
+                    _BUSY.pop(key, None)
                     tok = _total_tokens(usage)
                     if tok:
                         _LAST_USAGE[mdl] = tok
@@ -539,20 +629,42 @@ def complete(role: str, system: str, user: str, max_tokens: int = 1024,
                                   finish_reason=fin)
                 except Exception as e:
                     last = e
-                    if json_out and _drop_json_mode(e, mdl):
+                    if isinstance(e, meter.BudgetReached):
+                        raise
+                    attempted = True
+                    if getattr(e, "status_code", None) == 503:
+                        count = _BUSY.get(key, (0, 0.0))[0] + 1
+                        _BUSY[key] = (count, time.monotonic())
+                        if retries_503 < len(RETRY_503_DELAYS) and attempt < attempts - 1:
+                            retries_503 += 1
+                            continue
+                    else:
+                        _BUSY.pop(key, None)
+                    if (schema and _accepts_schema(p, mdl) and getattr(e, "status_code", None) == 400
+                            and re.search(r"response[_ ]?(?:format|schema)|json[_ ]?schema|additionalproperties",
+                                          str(e), re.I)):
+                        _NO_SCHEMA.add(key)
+                        print(f"  [{mdl}] 暂不支持该结构约束，本进程回退普通 JSON。")
+                        continue
+                    if (json_out or schema) and _drop_json_mode(e, mdl):
                         continue
                     if _is_rate_limit(e) and _is_daily_limit(e, name):
-                        wait = max(1.0, _retry_after(e, default=86400.0))
-                        _DAILY_BLOCKED[(name, mdl)] = (time.monotonic() + wait, e)
+                        wait = max(1.0, meter.until_reset() if name == "gemini"
+                                   else _retry_after(e, default=86400.0))
+                        _DAILY_BLOCKED[key] = (time.monotonic() + wait, e)
                         print(f"  [当日额度用尽] {name}{_daily_usage(e)}，约 {wait / 60:.0f} 分钟后恢复；后续批次跳过该模型。")
                         break
-                    if _is_rate_limit(e) and attempt < MAX_RL_RETRIES - 1:
+                    if _is_rate_limit(e) and attempt < attempts - 1:
+                        meter.check_retry_budget(name)
                         wait = min(_retry_after(e), MAX_RL_WAIT)
                         print(f"  [限流] {name}，等待 {wait:.0f}s 后重试 ({attempt + 1}/{MAX_RL_RETRIES})…")
                         time.sleep(wait)
                         continue
                     print(f"[provider {name} 失败] {type(e).__name__}: {e}")
                     break
+        except meter.BudgetReached as exc:
+            exc.attempted = attempted
+            raise
         except Exception as e:
             last = e
             print(f"[provider {name} 初始化失败] {type(e).__name__}: {e}")
@@ -844,53 +956,21 @@ def dump_bad(role: str, tag: str, text: str) -> str | None:
 
 
 def quota_report() -> None:
-    """查当前配额余量：python -m newsagg.ai --quota
-
-    发一次最小请求（几十 token），把 x-ratelimit-* 头打出来。
-    免费档除了每分钟 TPM，还有**每天** TPD（Groq 上 gpt-oss-120b 是 20 万），
-    日额度耗尽时只能等到次日，跑之前先看一眼能少走弯路。
-    """
-    provs = available_providers()
-    if not provs:
-        print("没有可用 provider（检查 .env）")
-        return
-    for name in provs:
-        p = PROVIDERS[name]
-        if p.sdk != "openai":
-            print(f"  {name}: 非 OpenAI 兼容接口，跳过")
-            continue
-        try:
-            raw = _client(p).chat.completions.with_raw_response.create(
-                model=model_for(p, "default"), max_tokens=1,
-                messages=[{"role": "user", "content": "."}],
-                extra_body=p.extra.get(model_for(p, "default")) or None)
-            h = raw.headers
-            print(f"  [{name}] {model_for(p, 'default')}")
-            print(f"    每分钟 token 余量 {h.get('x-ratelimit-remaining-tokens')}"
-                  f"/{h.get('x-ratelimit-limit-tokens')}"
-                  f"（{h.get('x-ratelimit-reset-tokens')} 后回满）")
-            print(f"    请求数余量     {h.get('x-ratelimit-remaining-requests')}"
-                  f"/{h.get('x-ratelimit-limit-requests')}"
-                  f"（{h.get('x-ratelimit-reset-requests')} 后重置）")
-        except Exception as e:
-            if _is_daily_limit(e, name):
-                w = _retry_after(e, default=0.0)
-                print(f"  [{name}] 当日额度已耗尽{_daily_usage(e)}"
-                      f"{f'，约 {w / 60:.0f} 分钟后恢复' if w else ''}")
-            else:
-                print(f"  [{name}] 查询失败：{type(e).__name__}: {str(e)[:100]}")
-
-    today = usage_today()
-    if today:
-        print("\n  本机今日累计用量（UTC 计日，仅统计本机调用）：")
-        for m, n in sorted(today.items(), key=lambda x: -x[1]):
-            print(f"    {m:<26} {n:>7,} tokens")
-        print("    注：每日上限不在响应头里，Groq 免费档 gpt-oss-120b 约 20 万/天，")
-        print("        耗尽时才会在报错里告知。此处为本机累计的近似值。")
+    """Show local counters without consuming a provider request."""
+    load_env()
+    db.init()
+    stats = meter.stats()
+    cap = stats["cap"] if stats["cap"] is not None else "未设置"
+    print(f"Gemini 本机请求（太平洋时间 {stats['day']}）：{stats['used']}，本地日上限：{cap}")
+    print("最近七个配额日（含失败与重试）：")
+    for row in stats["rows"]:
+        print(f"  {row['quota_day']} {row['model']} {row['role']}: "
+              f"{row['requests']} 次，{row['tokens'] or 0:,} tokens（已上报）")
+    print("项目实际额度请看 https://aistudio.google.com/rate-limit")
 
 
 def smoke_test() -> None:
-    """连通性自测：python -m newsagg.ai —— 用当前主用 provider 发一句最小请求。"""
+    """python -m newsagg.ai --smoke-test 用当前主用 provider 发一句最小请求。"""
     provs = available_providers()
     print("可用 provider（按顺序）:", provs or "（无——检查 .env 是否有对应 key）")
     if not provs:
@@ -911,8 +991,12 @@ def smoke_test() -> None:
 
 
 if __name__ == "__main__":
-    import sys
-    if "--quota" in sys.argv:
-        quota_report()
-    else:
+    import argparse
+    parser = argparse.ArgumentParser(description="AI 配额与连通性")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--quota", action="store_true", help="本地统计，不调用模型（默认）")
+    group.add_argument("--smoke-test", action="store_true", help="发送真实测试请求，消耗额度")
+    if parser.parse_args().smoke_test:
         smoke_test()
+    else:
+        quota_report()

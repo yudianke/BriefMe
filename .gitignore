@@ -37,3 +37,6 @@ Thumbs.db
 
 # 内部规划文档：含个人环境信息且部分已过时，README 已覆盖所需内容
 PLAN.md
+
+# Offline, time-frozen preview of the local reading archive.
+/preview/

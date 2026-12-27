@@ -14,7 +14,7 @@
       <a href="index.html">{{ m.t('首页', 'Home') }}</a> ›
       <a href="{{ region_file(region) }}">{{ m.t(label, label_en) }}</a> ›
       <span>{{ m.t('按来源', 'By source') }}</span>
-      <span class="nav-actions">{{ m.trivial_btn() }}{{ m.lang_btn() }}</span>
+      <span class="nav-actions">{{ m.explore_link() }}{{ m.trivial_btn() }}{{ m.print_btn() }}{{ m.lang_btn() }}</span>
     </nav>
     <h1>{{ m.t(label + '·按来源', label_en + ' · by source') }}</h1>
     <p class="meta">
@@ -36,6 +36,7 @@
     {{ m.srcbar(media) }}
 
     <main class="region-main">
+    {{ m.reader_filters() }}
     {% for s in sources %}
     <section class="src-group" data-src-section data-source="{{ s.id }}">
       <h2 class="jr-jh">
@@ -43,8 +44,7 @@
       </h2>
       <ul class="titles">
         {% for a in s.articles %}
-        <li data-source="{{ a.source }}" data-trivial="{{ 1 if a.trivial else 0 }}"
-        >{{ m.title_block(a) }}{{ m.meta_line(a) }}</li>
+        <li data-source="{{ a.source }}" data-trivial="{{ 1 if a.trivial else 0 }}" data-reader-url data-reader-item>{{ m.title_block(a) }}{{ m.meta_line(a) }}</li>
         {% endfor %}
       </ul>
     </section>
@@ -52,7 +52,7 @@
     <p class="empty">{{ m.t('过去 %d 小时暂无报道。'|format(window_hours),
                             'No reports in the past %d hours.'|format(window_hours)) }}</p>
     {% endfor %}
-    <p class="empty" id="allHidden" hidden>{{
+    <p class="empty" id="allHidden" role="status" aria-live="polite" hidden>{{
       m.t('已取消勾选全部来源。', 'All sources are unchecked.') }}</p>
     </main>
   </div>
@@ -60,5 +60,6 @@
   <script src="i18n.js"></script>
   <script src="localtime.js"></script>
   <script src="srcfilter.js"></script>
+  <script src="reader.js"></script>
 </body>
 </html>

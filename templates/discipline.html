@@ -13,7 +13,7 @@
       <a href="index.html">{{ m.t('首页', 'Home') }}</a> ›
       <a href="journals.html">{{ m.t('学术期刊', 'Journals') }}</a> ›
       <span>{{ m.t(name, name_en) }}</span>
-      <span class="nav-actions">{{ m.lang_btn() }}</span>
+      <span class="nav-actions">{{ m.explore_link() }}{{ m.print_btn() }}{{ m.lang_btn() }}</span>
     </nav>
     <h1>{{ m.t(name, name_en) }}</h1>
     <p class="meta">
@@ -28,6 +28,7 @@
     {{ m.srcbar(media, '期刊', 'Journals') }}
 
     <main class="region-main">
+    {{ m.reader_filters() }}
     {% for j in journals %}
     <section class="jr-journal" data-src-section data-source="{{ j.id }}">
       <h2 class="jr-jh">
@@ -46,16 +47,18 @@
       </h2>
       <ul class="paper-list">
         {% for p in j.papers %}
-        <li class="paper">
+        <li class="paper" data-reader-url data-reader-item>
           <div class="t">
             <a class="t-main" href="{{ p.url }}" target="_blank" rel="noopener">{{ p.title }}</a>
             {% if p.title_zh %}<span class="t-alt i18n-zh">{{ p.title_zh }}</span>{% endif %}
           </div>
           {% if p.authors %}<p class="paper-au">{{ p.authors }}</p>{% endif %}
-          {% if p.abstract %}<p class="paper-ab">{{ p.abstract }}</p>{% endif %}
+          {% if p.abstract %}<p class="paper-ab">{{ p.abstract }}</p>
+          {% else %}<span class="title-only">{{ m.t('暂无摘要', 'No abstract available') }}</span>{% endif %}
           <p class="paper-meta">
             {{ m.time_tag(p.published_at) }} ·
             <a class="jr-doi-link" href="{{ p.url }}" target="_blank" rel="noopener">{{ p.doi }}</a>
+            {{ m.reader_actions() }}
           </p>
         </li>
         {% endfor %}
@@ -64,23 +67,21 @@
     {% else %}
     <p class="empty">{{ m.t('该学科暂无论文。', 'No papers in this discipline yet.') }}</p>
     {% endfor %}
-    <p class="empty" id="allHidden" hidden>{{
+    <p class="empty" id="allHidden" role="status" aria-live="polite" hidden>{{
       m.t('已取消勾选全部期刊。', 'All journals are unchecked.') }}</p>
 
     <p class="jr-note">{{ m.t(
-      '「篇均被引」为 OpenAlex 两年篇均被引，**不是** Clarivate 影响因子（JIF）—— 后者是专有数据。'
-      '本页收录窗口内该学科的全部论文，不做数量截断；每本刊标注其实际收录区间。'
-      '元数据来自 Crossref，摘要由出版商提供，部分期刊未提供。',
-      '“cited” is the OpenAlex 2-year mean citedness — **not** the Clarivate Journal Impact '
-      'Factor, which is proprietary. This page lists every paper in the window for this '
-      'discipline, with no cap; the range shown per journal is what this site actually holds. '
-      'Metadata comes from Crossref; abstracts are supplied '
-      'by publishers and some journals provide none.') }}</p>
+      '「篇均被引」采用 OpenAlex 两年篇均被引，与 Clarivate 影响因子（JIF）口径不同。'
+      '日期为各刊实际收录区间。元数据来自 Crossref，部分摘要由 OpenAlex 补充。页面仅展示摘要片段。',
+      '“Cited” is the OpenAlex two-year mean citedness, a separate metric from the Clarivate Journal Impact Factor. '
+      'Dates show the range of papers collected for each journal. Metadata comes from Crossref, with additional '
+      'abstracts from OpenAlex. Only abstract excerpts appear here.') }}</p>
     </main>
   </div>
 
   <script src="i18n.js"></script>
   <script src="localtime.js"></script>
   <script src="srcfilter.js"></script>
+  <script src="reader.js"></script>
 </body>
 </html>

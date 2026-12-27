@@ -18,8 +18,10 @@ from __future__ import annotations
 
 
 from . import db
-from .ai import complete, parse_items, short_id, is_daily_limit
+from .ai import complete, parse_items, short_id, is_daily_limit, limit_reason
 from .models import WINDOW_HOURS
+from .quality import batch_schema, safe_translation
+from .translation_batches import BatchResult, TranslationStats, translate_batches, translate_titles
 
 TITLE_BATCH = 25       # 标题短，一批 25 条
 TITLE_MAX_TOK = 1800
@@ -30,6 +32,7 @@ _TITLE_SYSTEM = (
     "You translate Chinese news headlines into English. "
     "Produce a concise, accurate English headline in news style. "
     "Use the conventional English names of people, places and organisations. "
+    "Preserve attribution, negation, time order and numbers (10亿 = 1 billion). "
     "Do not editorialise, do not expand, do not add quotation marks.\n"
     'Output JSON only: {"items":[{"id":"shortID","en":"English headline"}]}'
 )
@@ -42,7 +45,7 @@ _TEXT_SYSTEM = (
     "their usual English form (路透 -> Reuters, 新华社 -> Xinhua, 央视 -> CCTV, "
     "财新 -> Caixin, 第一财经 -> Yicai, 参考消息 -> Cankao Xiaoxi, "
     "南方周末 -> Southern Weekly, 联合早报 -> Lianhe Zaobao).\n"
-    "- Plain factual news English. Do not add, drop, soften or comment on anything.\n"
+    "- Preserve numbers and units (10亿 = 1 billion). Do not add or drop facts.\n"
     'Output JSON only: {"items":[{"id":"ID","en":"translated text"}]}'
 )
 
@@ -51,7 +54,7 @@ _EVENT_SYSTEM = (
     "Each item has a short headline and a one-sentence factual brief. "
     "Translate both into plain news English, keeping them equally short. "
     "Use conventional English names of people, places and organisations. "
-    "Do not add or drop information.\n"
+    "Preserve numbers and units (10亿 = 1 billion). Do not add or drop information.\n"
     'Output JSON only: {"items":[{"id":"ID","title":"...","summary":"..."}]}'
 )
 
@@ -70,144 +73,112 @@ def _batches_by_chars(rows: list, text_of, budget: int = TEXT_CHAR_BUDGET):
         yield batch
 
 
-def _batch_log(head: str, ok: int, n: int, unit: str, text: str) -> None:
-    """逐批日志：打**实际落库数**而不是送入数。
-
-    送入数看上去永远正常，整批解析失败时也照样显示「25 条」，
-    丢数据完全看不出来——同 aa8c3e7 在 translate.py 里修的那个问题。
-    """
-    if ok == n:
-        print(f"{head}: {ok} {unit}")
-    else:
-        print(f"{head}: {ok}/{n} {unit} —— {n - ok} {unit}未落库"
-              f"（模型输出 {len(text)} 字符）")
-
-
-# ----------------------------------------------------------------- 1. 译题
-
-def titles(hours: int = WINDOW_HOURS) -> int:
-    rows = db.untranslated_en(hours)
-    if not rows:
-        print("  英文译题：无待翻译条目。")
-        return 0
-    done = 0
-    for i in range(0, len(rows), TITLE_BATCH):
-        batch = rows[i:i + TITLE_BATCH]
-        id_map = {r["id"][:12]: r["id"] for r in batch}
-        listing = "\n".join(f"{r['id'][:12]}\t{r['title']}" for r in batch)
+def titles(hours: int = WINDOW_HOURS, *, reports=None) -> int:
+    def request(listing):
         user = f"Translate each line (shortID<tab>Chinese headline) into English:\n{listing}"
-        try:
-            text = complete("translate", _TITLE_SYSTEM, user,
-                            max_tokens=TITLE_MAX_TOK, temperature=0,
-                            json_out=True).text
-        except Exception as e:
-            if is_daily_limit(e):
-                raise
-            print(f"  [英文译题批 {i // TITLE_BATCH + 1} 失败] {type(e).__name__}: {e}")
-            continue
-        ok = set()
-        for item in parse_items(text):
-            full = id_map.get(short_id(item))      # 容忍整行回显，见 aa8c3e7
-            en = (item.get("en") or "").strip()
-            if full and en:
-                db.set_title_en(full, en)
-                ok.add(full)
-        done += len(ok)
-        # 打实际落库数而不是送入数，否则整批丢失在日志里完全看不出来
-        _batch_log(f"  英文译题批 {i // TITLE_BATCH + 1}", len(ok), len(batch),
-                   "条", text)
-    print(f"  英文译题完成，共 {done} 条。")
-    return done
+        return complete("translate", _TITLE_SYSTEM, user, max_tokens=TITLE_MAX_TOK,
+                        temperature=0, json_out=True, schema=batch_schema("en"))
+
+    return translate_titles(db.untranslated_en(hours), label="英文译题", batch_size=TITLE_BATCH,
+                            request=request, save=db.set_title_en, field="en",
+                            reports=reports, raise_on_limit=True)
 
 
-# ----------------------------------------------------------------- 2. 分类纪要
+def summaries(*, reports=None) -> int:
+    def key(row):
+        return f"{row['region']}|{row['category']}"
 
-def summaries() -> int:
-    rows = db.summaries_without_en()
-    if not rows:
-        print("  英文纪要：无待翻译条目。")
-        return 0
-    done = 0
-    for n, batch in enumerate(_batches_by_chars(rows, lambda r: r["ai_text"]), 1):
-        # 用 region|category 当 ID：本身就唯一，回写时不必再查表
-        id_map = {f"{r['region']}|{r['category']}": r for r in batch}
-        blocks = "\n\n".join(f"### {k}\n{r['ai_text']}" for k, r in id_map.items())
+    def request(batch):
+        blocks = "\n\n".join(f"### {key(r)}\n{r['ai_text']}" for r in batch)
         user = ("Translate each block below into English. "
                 "The heading line (### region|category) is the item's ID.\n\n" + blocks)
-        try:
-            text = complete("translate", _TEXT_SYSTEM, user,
-                            max_tokens=TEXT_MAX_TOK, temperature=0,
-                            json_out=True).text
-        except Exception as e:
-            if is_daily_limit(e):
-                raise
-            print(f"  [英文纪要批 {n} 失败] {type(e).__name__}: {e}")
-            continue
-        ok = 0
-        for item in parse_items(text):
-            # 这里的 ID 是 region|category，不含制表符，直接 strip 即可
-            row = id_map.get(str(item.get("id", "") or "").strip())
+        return complete("translate", _TEXT_SYSTEM, user, max_tokens=TEXT_MAX_TOK,
+                        temperature=0, json_out=True, schema=batch_schema("en"))
+
+    def store(batch, result, outcome: BatchResult):
+        id_map = {key(r): r for r in batch}
+        saved, rejected = outcome.saved, set()
+        for item in parse_items(result.text):
+            sid = short_id(item)
+            row = id_map.get(sid)
             en = (item.get("en") or "").strip()
-            if row is not None and en:
-                db.set_summary_en(row["region"], row["category"], en, row["date"], row["generated_at"])
-                ok += 1
-        done += ok
-        _batch_log(f"  英文纪要批 {n}", ok, len(batch), "段", text)
-    print(f"  英文纪要完成，共 {done} 段。")
-    return done
+            if row is None or sid in saved or not en:
+                continue
+            # 页面按行号引用证据，译文不能合并或遗漏原文的条目。
+            original = [s for s in row["ai_text"].splitlines() if s.strip()]
+            translated = [s for s in en.splitlines() if s.strip()]
+            if (len(original) != len(translated)
+                    or not all(safe_translation(a, b) for a, b in zip(original, translated))):
+                rejected.add(sid)
+                continue
+            db.set_summary_en(row["region"], row["category"], "\n".join(translated),
+                              row["date"], row["generated_at"])
+            saved.add(sid)
+        outcome.missing = [r for sid, r in id_map.items() if sid not in saved and sid not in rejected]
+
+    return translate_batches(db.summaries_without_en(), label="英文纪要",
+                             batches=lambda rows: _batches_by_chars(rows, lambda r: r["ai_text"]),
+                             request=request, store=store, reports=reports, raise_on_limit=True)
 
 
-# ----------------------------------------------------------------- 3. Top5 事件
-
-def events() -> int:
-    rows = db.events_without_en()
-    if not rows:
-        print("  英文 Top5：无待翻译条目。")
-        return 0
-    done = 0
-    for n, batch in enumerate(
-            _batches_by_chars(rows, lambda r: r["title"] + r["summary"]), 1):
-        id_map = {r["id"]: r for r in batch}
+def events(*, reports=None) -> int:
+    def request(batch):
         blocks = "\n\n".join(
             f"### {r['id']}\ntitle: {r['title']}\nsummary: {r['summary']}" for r in batch)
         user = ("Translate each item below into English. "
                 "The heading line (### ID) is the item's ID.\n\n" + blocks)
-        try:
-            text = complete("translate", _EVENT_SYSTEM, user,
-                            max_tokens=TEXT_MAX_TOK, temperature=0,
-                            json_out=True).text
-        except Exception as e:
-            if is_daily_limit(e):
-                raise
-            print(f"  [英文 Top5 批 {n} 失败] {type(e).__name__}: {e}")
-            continue
-        ok = 0
-        for item in parse_items(text):
-            row = id_map.get(short_id(item))
-            title_en = (item.get("title") or "").strip()
-            summary_en = (item.get("summary") or "").strip()
-            if row is not None and title_en and summary_en:
+        return complete("translate", _EVENT_SYSTEM, user, max_tokens=TEXT_MAX_TOK,
+                        temperature=0, json_out=True, schema=batch_schema("title", "summary"))
+
+    def store(batch, result, outcome: BatchResult):
+        id_map = {r["id"]: r for r in batch}
+        saved, rejected = outcome.saved, set()
+        for item in parse_items(result.text):
+            sid = short_id(item)
+            row = id_map.get(sid)
+            if row is None or sid in saved:
+                continue
+            title_en = safe_translation(row["title"], item.get("title", ""))
+            summary_en = safe_translation(row["summary"], item.get("summary", ""))
+            if title_en and summary_en:
                 db.set_event_en(row["id"], title_en, summary_en)
-                ok += 1
-        done += ok
-        _batch_log(f"  英文 Top5 批 {n}", ok, len(batch), "条", text)
-    print(f"  英文 Top5 完成，共 {done} 条。")
-    return done
+                saved.add(sid)
+            elif (item.get("title") or "").strip() and (item.get("summary") or "").strip():
+                rejected.add(sid)
+        outcome.missing = [r for sid, r in id_map.items() if sid not in saved and sid not in rejected]
+
+    def batches(rows):
+        return _batches_by_chars(rows, lambda r: r["title"] + r["summary"])
+
+    return translate_batches(db.events_without_en(), label="英文 Top5", batches=batches,
+                             request=request, store=store, reports=reports, raise_on_limit=True)
 
 
-def run_all(hours: int = WINDOW_HOURS) -> int:
+def run_all(hours: int = WINDOW_HOURS, *, reports=None) -> int:
     """三步依次执行；单步异常不影响其余两步（缺的部分页面回退中文）。"""
+    if reports is None:
+        reports = []
     total = 0
-    for label, fn in (("译题", lambda: titles(hours)),
-                      ("分类纪要", summaries),
-                      ("Top5 事件", events)):
+    stopped = False
+    tasks = (("英文译题", lambda: titles(hours, reports=reports), lambda: db.untranslated_en(hours)),
+             ("英文纪要", lambda: summaries(reports=reports), db.summaries_without_en),
+             ("英文 Top5", lambda: events(reports=reports), db.events_without_en))
+    for label, fn, pending in tasks:
+        before = len(reports)
         try:
+            if stopped:
+                # 额度不足时只统计后续积压，不再调用模型。
+                reports.append(TranslationStats(label, len(pending())))
+                continue
             total += fn()
         except Exception as e:
             if is_daily_limit(e):
-                print("  英文处理因当日额度耗尽停止，已完成结果保留。")
-                break
-            print(f"  [英文{label} 中断] {type(e).__name__}: {e}")
+                if len(reports) > before:
+                    total += reports[-1].saved
+                print(f"  {limit_reason(e)}已保留完成的英文内容。")
+                stopped = True
+                continue
+            print(f"  [{label} 中断] {type(e).__name__}: {e}")
     return total
 
 

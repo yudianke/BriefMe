@@ -14,9 +14,7 @@
       <a href="{{ region_file(region) }}">{{ m.t(region_label, region_label_en) }}</a> ›
       <span>{{ m.t(category, category_en) }}</span>
       <span class="nav-actions">
-        <button type="button" class="trivial-btn" id="trivialToggle" aria-pressed="false">{{
-          m.t('隐藏琐碎新闻', 'Hide trivia') }}</button>
-        {{ m.lang_btn() }}
+        {{ m.explore_link() }}{{ m.trivial_btn() }}{{ m.print_btn() }}{{ m.lang_btn() }}
       </span>
     </nav>
     <h1>{{ m.t(category, category_en) }}</h1>
@@ -42,19 +40,35 @@
           {% endif %}
         {% endif %}
         {% if summary %}
-          <div class="i18n-zh">
-            {% for line in summary.split('\n') if line.strip() %}
-            <p class="sum-line">{{ line.strip() }}</p>
-            {% endfor %}
+          {% set zh_lines = summary.splitlines() | map('trim') | select | list %}
+          {% set en_lines = (summary_en or summary).splitlines() | map('trim') | select | list %}
+          {% set aligned = zh_lines|length == en_lines|length %}
+          {# 旧译文可能合并过段落，无法一一对应时不能将中文行号套在译文上。 #}
+          {% for line in zh_lines %}
+          <div class="brief-item{% if not aligned %} i18n-zh{% endif %}">
+            <p class="sum-line">{{ m.t(line, en_lines[loop.index0]) if aligned else line }}</p>
+            {% set refs = (evidence or {}).get(loop.index0, []) %}
+            {% if refs %}
+            <details class="report-details">
+              <summary>{{ m.t('查看依据（%d）'|format(refs|length), 'View sources (%d)'|format(refs|length)) }}</summary>
+              {{ m.report_list(refs) }}
+            </details>
+            {% endif %}
           </div>
+          {% endfor %}
+          {% if not aligned %}
           <div class="i18n-en">
-            {% for line in summary_en.split('\n') if line.strip() %}
-            <p class="sum-line">{{ line.strip() }}</p>
-            {% endfor %}
+            {% for line in en_lines %}<p class="sum-line">{{ line }}</p>{% endfor %}
+            {% if evidence %}<p class="sum-note">Switch to Chinese to see the sources for each original item.</p>{% endif %}
           </div>
-          <p class="sum-note">{{
-            m.t('纪要基于该分类全部来源撰写，不随左侧筛选变化。',
-                'The brief covers every source in this category and does not change with the filter.') }}</p>
+          {% endif %}
+          <p class="sum-note">
+            {% if material_count is number %}
+            {{ m.t('当前候选 %d / %d 篇。'|format(material_count, articles|length),
+                   'Current candidates: %d of %d. '|format(material_count, articles|length)) }}
+            {% endif %}
+            {{ m.t('纪要依据标题和已有摘录整理，不随筛选变化。', 'The brief uses headlines and available excerpts. Filters only change the list below.') }}
+          </p>
         {% elif summary_status and summary_status.expired %}
           <p class="empty">{{ m.t('旧纪要已超出当前阅读窗口，暂不展示。', 'The previous brief is outside the reading window and is hidden.') }}</p>
         {% else %}
@@ -63,18 +77,20 @@
         {% endif %}
       </section>
 
+      {{ m.reader_filters() }}
       <section class="articles">
         {% for a in articles %}
-        <article data-source="{{ a.source }}" data-trivial="{{ 1 if a.trivial else 0 }}">
+        <article data-source="{{ a.source }}" data-trivial="{{ 1 if a.trivial else 0 }}" data-reader-url data-reader-item>
           {{ m.title_block(a, tag='h3') }}
-          <p>{{ m.meta_line(a, 'md') }}</p>
-          {% if a.excerpt %}<p class="excerpt">{{ a.excerpt }}</p>{% endif %}
+          {{ m.meta_line(a, 'md') }}
+          {% if a.excerpt %}<p class="excerpt">{{ a.excerpt }}</p>
+          {% else %}<span class="title-only">{{ m.t('仅标题', 'Headline only') }}</span>{% endif %}
           <a class="orig" href="{{ a.url }}" target="_blank" rel="noopener">{{
             m.t('阅读原文 →', 'Read the original →') }}</a>
         </article>
         {% endfor %}
       </section>
-      <p class="empty" id="allHidden" hidden>{{
+      <p class="empty" id="allHidden" role="status" aria-live="polite" hidden>{{
         m.t('已隐藏全部来源，请在左侧至少勾选一家媒体。',
             'All sources are hidden — tick at least one on the left.') }}</p>
     </main>
@@ -83,5 +99,6 @@
   <script src="i18n.js"></script>
   <script src="localtime.js"></script>
   <script src="srcfilter.js"></script>
+  <script src="reader.js"></script>
 </body>
 </html>

@@ -17,7 +17,8 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from . import db
+from . import db, meter
+from .quality import safe_pick_reason, safe_translation
 from .models import (CATEGORIES, CATEGORIES_EN, REGION_NAV, REGION_NAV_EN, REGIONS,
                      SOURCE_LOGOS, SOURCE_WINDOW_HOURS, WINDOW_HOURS)
 
@@ -164,7 +165,36 @@ def discipline_filename(disc_id: str) -> str:
     return f"disc-{disc_id}.html"
 
 
-def render_journals(env: Environment, generated_utc: str) -> set[str] | None:
+def checked(row) -> dict:
+    """Suppress suspect cached translations without rewriting the original DB."""
+    result = dict(row)
+    for field in ("title_zh", "title_en"):
+        if result.get(field):
+            result[field] = safe_translation(result["title"], result[field])
+    if result.get("reason"):
+        reason = safe_pick_reason(result["title"], result.get("abstract") or "", result["reason"])
+        if reason != result["reason"]:
+            result.update(reason=reason, reason_en="Check the original paper before relying on this recommendation.")
+    return result
+
+
+def evidence_for(region, category, generated_at, articles) -> dict:
+    """Only link the exact edition and unchanged articles still in this window."""
+    if not generated_at:
+        return {}
+    by_id = {a["id"]: a for a in articles if (a["updated_at"] or "") <= generated_at}
+    with db.connect() as conn:
+        rows = conn.execute("""SELECT line_no, article_id FROM summary_evidence
+                            WHERE region=? AND category=? AND generated_at=? ORDER BY line_no""",
+                            (region, category, generated_at)).fetchall()
+    result = {}
+    for i, aid in rows:
+        if aid in by_id:
+            result.setdefault(i, []).append(by_id[aid])
+    return result
+
+
+def render_journals(env: Environment, generated_utc: str, sources=()) -> set[str] | None:
     """学术期刊总览页 + 每个学科一页。
 
     与新闻部分完全分离：只读 papers / paper_picks / journal_metrics 三张表，
@@ -183,7 +213,16 @@ def render_journals(env: Environment, generated_utc: str) -> set[str] | None:
     # 每个学科只取一次，总览页与学科页共用这一份。
     # 必须共用而不是各查各的：卡片徽章、筛选栏分项、学科页实际渲染条数
     # 三者要对得上，来源不同就会出现「徽章写 129、点进去只有 115 篇」。
-    disc_rows = {d["id"]: db.papers_by_discipline(d["id"]) for d in disciplines}
+    disc_rows = {d["id"]: [checked(r) for r in db.papers_by_discipline(d["id"])] for d in disciplines}
+    journal_health = dict(total=len(journals), success=0, error=0, partial=0, skipped=0, unknown=0,
+                          papers=sum(len(rows) for rows in disc_rows.values()),
+                          missing_abstract=sum(not p["abstract"] for rows in disc_rows.values() for p in rows))
+    statuses = {s["source_id"]: s["status"] for s in sources if s["kind"] == "journal"}
+    for jid in jmeta:
+        state = statuses.get(jid)
+        if state == "empty":
+            state = "success"
+        journal_health[state if state in ("success", "error", "partial", "skipped") else "unknown"] += 1
     per_journal = {
         d: {jid: sum(1 for r in rows if r["journal_id"] == jid)
             for jid in {r["journal_id"] for r in rows}}
@@ -214,7 +253,7 @@ def render_journals(env: Environment, generated_utc: str) -> set[str] | None:
                 "journal_name_en": j.get("name_en") or p["journal_name"],
                 "mean_citedness": m.get("mean_citedness")}
 
-    picks = {pool: [decorate(p) for p in db.latest_picks(pool)]
+    picks = {pool: [decorate(checked(p)) for p in db.latest_picks(pool)]
              for pool in ("sci", "ssci")}
 
     cards = []
@@ -237,7 +276,7 @@ def render_journals(env: Environment, generated_utc: str) -> set[str] | None:
 
     (OUT / "journals.html").write_text(
         env.get_template("journals.html").render(
-            picks=picks, cards=cards, n_journals=len(journals),
+            picks=picks, cards=cards, n_journals=len(journals), journal_health=journal_health,
             media=media_list((jid, n) for pj in per_journal.values()
                              for jid, n in pj.items()),
             window_days=db.PAPER_WINDOW_DAYS, pick_days=db.PAPER_PICK_DAYS,
@@ -289,19 +328,29 @@ def render(hours: int = WINDOW_HOURS) -> None:
     generated = set()
     env = _env()
     names_en = source_names_en()
-    generated_utc = datetime.now(timezone.utc).isoformat()
+    generated_utc = (db.snapshot_time or datetime.now(timezone.utc)).isoformat()
+    from . import health, explore
+    from .events import CANDIDATES
+    from .summarize import MATERIAL_PER_CAT
+    sources = health.overview()
+    (OUT / 'source-status.html').write_text(env.get_template('source_status.html').render(
+        sources=sources, generated_utc=generated_utc), encoding='utf-8')
 
     # ---------- 首页：Top5 事件 ----------
     home = {}
     for region in REGIONS:
         events = db.top_events(region, limit=5, hours=hours)
-        fallback = [] if events else db.recent_articles(hours, region, limit=5)
+        for e in events:
+            e["articles"] = [checked(a) for a in e["articles"]]
+        recent = db.recent_articles(hours, region)
+        fallback = [] if events else [checked(a) for a in recent[:5]]
         home[region] = {
             "label": REGION_NAV[region],
             "label_en": REGION_NAV_EN[region],
             "events": events,
             "fallback": fallback,
-            "total": len(db.recent_articles(hours, region)),
+            "total": len(recent),
+            "candidate_count": min(CANDIDATES, len(recent)),
         }
     (OUT / "index.html").write_text(
         env.get_template("home.html").render(
@@ -318,7 +367,7 @@ def render(hours: int = WINDOW_HOURS) -> None:
         for cat in CATEGORIES:
             if not counts.get(cat):
                 continue
-            arts = db.recent_by_category(region, cat, hours)
+            arts = [checked(a) for a in db.recent_by_category(region, cat, hours)]
             cat_articles[cat] = arts
             # 该分类下各家媒体的条数：前端按媒体筛选后据此更新计数徽章
             per_src: dict[str, int] = {}
@@ -405,7 +454,7 @@ def render(hours: int = WINDOW_HOURS) -> None:
                 "id": a["source"], "name": a["source_name"],
                 "name_en": names_en.get(a["source"]) or a["source_name"],
                 "articles": []})
-            g["articles"].append(a)
+            g["articles"].append(checked(a))
         src_groups = sorted(by_src.values(), key=lambda g: -len(g["articles"]))
         src_media = sorted(
             ({"id": g["id"], "name": g["name"], "name_en": g["name_en"],
@@ -431,17 +480,20 @@ def render(hours: int = WINDOW_HOURS) -> None:
                                category=c["category"], category_en=c["category_en"],
                                summary=summary, summary_en=summary_en, summary_status=status,
                                articles=arts, media=cat_media[c["category"]],
+                               evidence=evidence_for(region, c["category"], status["generated_at"], arts),
+                               material_count=min(MATERIAL_PER_CAT, len(arts)),
                                generated_utc=generated_utc),
                 encoding="utf-8")
             generated.add(c["link"])
             n_cat_pages += 1
 
-    journal_pages = render_journals(env, generated_utc)
+    journal_pages = render_journals(env, generated_utc, sources)
+    explore.render_explore(env, OUT, generated_utc, stats=meter.stats())
     # 配置暂时读不到时保留上一轮学术页；只有成功渲染才判断哪些学科已过期。
     generated.update(journal_pages if journal_pages is not None else
                      (p.name for p in OUT.glob("disc-*.html")))
 
-    for asset in ("style.css", "i18n.js", "localtime.js", "srcfilter.js"):
+    for asset in ("style.css", "i18n.js", "localtime.js", "srcfilter.js", "reader.js"):
         src = TEMPLATES / asset
         if src.exists():
             (OUT / asset).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")

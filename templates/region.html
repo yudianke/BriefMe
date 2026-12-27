@@ -36,7 +36,7 @@
              class="count">{{ c.count }}</span></a>
           <ul class="titles">
             {% for a in c.articles %}
-            <li data-source="{{ a.source }}" data-trivial="{{ 1 if a.trivial else 0 }}">{{ m.title_block(a) }}{{ m.meta_line(a) }}</li>
+            <li data-source="{{ a.source }}" data-trivial="{{ 1 if a.trivial else 0 }}" data-reader-url{% if loop.index0 >= preview_per_cat %} hidden{% endif %}>{{ m.title_block(a) }}{{ m.meta_line(a) }}</li>
             {% endfor %}
           </ul>
           <a class="more" href="{{ c.link }}">{{ m.t('查看全部', 'View all') }}
@@ -44,7 +44,7 @@
         </section>
         {% endfor %}
       </div>
-      <p class="empty" id="allHidden" hidden>{{
+      <p class="empty" id="allHidden" role="status" aria-live="polite" hidden>{{
         m.t('已隐藏全部来源，请在左侧至少勾选一家媒体。',
             'All sources are hidden — tick at least one on the left.') }}</p>
 
@@ -61,5 +61,6 @@
   <script src="i18n.js"></script>
   <script src="localtime.js"></script>
   <script src="srcfilter.js"></script>
+  <script src="reader.js"></script>
 </body>
 </html>

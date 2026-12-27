@@ -1,8 +1,7 @@
 """SQLite 读写、去重，以及**统一的滚动窗口**查询层（窗口长度见 models.WINDOW_HOURS）。
 
-规则（全局强制）：UI 与 AI 输入只能看到 `published_at`（媒体发布时间，UTC）
-落在「当前时间往前 WINDOW_HOURS 小时」内的新闻。数据库长期保留历史，
-但所有对外查询都必须走本模块的 recent_* 函数，不要自己写 SELECT。
+新闻首页、分类与 AI 输入只用滚动窗口内已发布的报道。
+显式历史回看、同题追踪和本地检索可读取更早记录。
 """
 from __future__ import annotations
 
@@ -13,6 +12,14 @@ from pathlib import Path
 from .models import DDL, SOURCE_WINDOW_HOURS, WINDOW_HOURS, Article
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "news.db"
+
+
+# Only set while rendering a local copy for the offline preview.
+snapshot_time: datetime | None = None
+
+
+def _now() -> datetime:
+    return snapshot_time or datetime.now(timezone.utc)
 
 
 class _Connection(sqlite3.Connection):
@@ -69,7 +76,7 @@ def init() -> None:
 
 def window_cutoff(hours: int = WINDOW_HOURS) -> str:
     """滚动窗口起点（UTC ISO8601）。所有查询共用同一口径。"""
-    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    return (_now() - timedelta(hours=hours)).isoformat()
 
 
 def _window_sql(hours: int = WINDOW_HOURS, alias: str = "") -> tuple[str, list]:
@@ -98,11 +105,11 @@ def _window_sql(hours: int = WINDOW_HOURS, alias: str = "") -> tuple[str, list]:
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return _now().isoformat()
 
 
 def today_key() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+    return _now().date().isoformat()
 
 
 DUP_WINDOW_HOURS = 18
@@ -504,10 +511,27 @@ def dropped_by_pattern() -> list[sqlite3.Row]:
 
 # ---------- 事件（Top5） ----------
 
-def save_events(region: str, events: list[dict]) -> None:
+def events_reusable(region: str, fingerprint: str, hours: int = WINDOW_HOURS) -> bool:
+    """Reuse only the intact, still-visible batch saved for these exact inputs."""
+    with connect() as conn:
+        state = conn.execute('SELECT * FROM event_build_state WHERE region=?', (region,)).fetchone()
+        if not state or state['fingerprint'] != fingerprint:
+            return False
+        rows = conn.execute('SELECT * FROM events WHERE region=? AND date=?',
+                            (region, state['date'])).fetchall()
+        if len(rows) != state['event_count'] or not rows:
+            return False
+        if any(r['generated_at'] != state['generated_at'] for r in rows):
+            return False
+    return len(top_events(region, limit=state['event_count'], hours=hours)) == state['event_count']
+
+
+def save_events(region: str, events: list[dict], *, fingerprint: str | None = None) -> None:
     """覆盖写入某地区当天的 Top 事件。events: [{id,title,summary,article_ids}]"""
     date, now = today_key(), utc_now()
     with connect() as conn:
+        # Manual replacements invalidate automatic reuse; failed writes roll this back too.
+        conn.execute('DELETE FROM event_build_state WHERE region=?', (region,))
         old = [r[0] for r in conn.execute(
             "SELECT id FROM events WHERE region=? AND date=?", (region, date))]
         for eid in old:
@@ -524,6 +548,9 @@ def save_events(region: str, events: list[dict]) -> None:
                     "INSERT OR IGNORE INTO event_articles(event_id,article_id) VALUES(?,?)",
                     (e["id"], aid),
                 )
+        if fingerprint and events:
+            conn.execute('INSERT INTO event_build_state VALUES(?,?,?,?,?)',
+                         (region, fingerprint, date, now, len(events)))
 
 
 def top_events(region: str, limit: int = 5, hours: int = WINDOW_HOURS) -> list[dict]:
@@ -558,6 +585,7 @@ def top_events(region: str, limit: int = 5, hours: int = WINDOW_HOURS) -> list[d
                 # 英文缺失（没跑 --en，或那一步被限流打断）时回退到中文，
                 # 保证英文界面不会出现空标题。
                 out.append({
+                    "id": e["id"],
                     "title": e["title"], "summary": e["summary"],
                     "generated_at": e["generated_at"],
                     "title_en": e["title_en"] or e["title"],
@@ -581,7 +609,7 @@ PAPER_KEEP_DAYS = 365      # 超出则清理，约 9000 行/年
 
 
 def paper_cutoff(days: int = PAPER_WINDOW_DAYS) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    return (_now() - timedelta(days=days)).isoformat()
 
 
 def upsert_papers(papers: list[dict]) -> int:

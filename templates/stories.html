@@ -1,0 +1,31 @@
+{% import "_macros.html" as st %}
+<div class="story-reader">
+  <div class="story-toolbar">
+    <label for="story-choose">{{ st.t('选择榜单事件', 'Choose a Top 5 story') }}</label>
+    <select id="story-choose" disabled></select>
+    <label class="story-check">
+      <input type="checkbox" id="story-related" checked>
+      {{ st.t('包含标题相似的报道', 'Include related headlines') }}
+    </label>
+  </div>
+  <p id="story-status" class="meta" role="status">{{ st.t('正在读取本地榜单…', 'Reading saved editions…') }}</p>
+  <div id="story-body" hidden>
+    <header class="story-header">
+      <p id="story-kicker"></p>
+      <h2 id="story-title"></h2>
+      <p id="story-delta"></p>
+      <p id="story-caution" class="meta"></p>
+    </header>
+    <div class="story-views">
+      <button type="button" data-story-view="compare" aria-pressed="true">{{ st.t('同题对读', 'Compare coverage') }}</button>
+      <button type="button" data-story-view="timeline" aria-pressed="false">{{ st.t('报道时间线', 'Timeline') }}</button>
+    </div>
+    <div id="story-content"></div>
+    <details class="story-method">
+      <summary>{{ st.t('怎么看这些结果？', 'How to read this view') }}</summary>
+      <p>{{ st.t('栏目按媒体分组。榜单引用保留当时的选稿记录，相似报道依据原题和已有译题的文字重合度查找，可能漏选或误配。两组媒体的报道数量不能代表事件重要性。', 'Outlets are grouped by their feed settings. Original links come from saved editions. Other matches use headline and translation overlap. Matches can be incomplete or unrelated. Counts do not measure importance.') }}</p>
+      <p>{{ st.t('可选的 Gemini 选摘仅在运行时加 --compare 后生成。模型从两组各挑一段原题或节选，程序逐字核对。选摘只代表所引报道，点开原文可核实上下文。', 'Optional Gemini selections are generated with --compare. Each passage is checked against the supplied headline or excerpt. These excerpts represent two individual reports. Open each source to check its context.') }}</p>
+      <p>{{ st.t('时间线按媒体标注的发布时间排列。新增按首次收录时间计算，仅比较同组媒体的两次留存榜单。同日重跑可能覆盖当日早先的榜单。标题数字直接摘自原题，单位、统计对象和时间可能不同。', 'The timeline uses publication times. New items use first collection times between saved editions in the same group. A rerun may replace an earlier edition that day. Figures come from original headlines and can refer to different units, subjects or times.') }}</p>
+    </details>
+  </div>
+</div>

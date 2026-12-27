@@ -1,0 +1,24 @@
+# Optional --research supplement. Public metadata only, no API key or AI request.
+# These English search terms are sent to arXiv and DBLP when enabled.
+keywords:
+  - SLAM
+  - VSLAM
+  - VPR
+  - visual place recognition
+  - loop closure
+  - visual odometry
+  - visual localization
+  - relocalization
+  - camera localization
+  - navigation
+  - simultaneous localization and mapping
+arxiv:
+  enabled: true
+  categories: [cs.RO, cs.CV]
+  days: 90
+  max_results: 120
+dblp:
+  # DBLP reports the conference year, not a full publication date. Search this
+  # year and the preceding year, and retain only the named conference series.
+  venues: [ICRA, IROS, CVPR, NeurIPS]
+  max_results_per_venue: 150

@@ -299,3 +299,113 @@ code { background: var(--chip); padding: 1px 6px; border-radius: 4px; font-size:
 }
 /* Filtering must override layout rules such as .cat-card { display:flex }. */
 [hidden] { display: none !important; }
+.health-page { max-width: 1100px; margin: 0 auto; padding: 1rem; }
+.health-source { border-bottom: 1px solid #ddd; padding: 1rem 0; overflow-wrap: anywhere; }
+.health-attempt { padding-left: 1rem; border-left: 2px solid #ddd; }
+
+/* 阅读与核对原文 */
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+.nav-actions, .col-h { flex-wrap: wrap; max-width: 100%; }
+.navlink:hover:not(.active) { border-color: var(--accent); color: var(--accent); }
+.t-main, .t-alt, .ev-title, .ev-sum, .paper, .excerpt, .sum-line { overflow-wrap: anywhere; }
+.top-col, .pick-col, .cat-card { min-width: 0; }
+.home { max-width: 1250px; }
+.home header.site { margin-bottom: 14px; }
+.home header.site h1 { font-size: 32px; letter-spacing: -.04em; }
+.edition { font-size: 15px; margin-left: 6px; color: var(--accent); letter-spacing: .04em; }
+.edition-tools, .listen-tools, .reader-tools, .reader-modes, .paper-meta {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.edition-tools, .reader-tools {
+  margin-bottom: 20px; font-size: 13px; color: var(--muted); gap: 8px 16px;
+}
+.edition-tools > span, .reader-total { margin-right: auto; }
+.edition-tools a, .reader-tools a, .story-link, .journal-health a { text-decoration: none; }
+.edition-tools a:hover, .reader-tools a:hover, .story-link:hover, .journal-health a:hover { text-decoration: underline; }
+.listen-tools { font-size: 12px; }
+#listenBrief:not(:disabled) { color: var(--accent); border-color: currentColor; }
+#listenBrief:disabled { cursor: default; }
+.list-meta { margin: -2px 0 12px; color: var(--muted); font-size: 12px; }
+.ev-title { font-size: 17px; }
+.ev-sum { line-height: 1.7; }
+.ev-foot { margin: 10px 0 0 32px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 13px; }
+.story-link { float: right; margin: 0 0 4px 8px; }
+.ev-foot::after { content: ""; clear: both; display: block; }
+.report-details summary { color: var(--link); cursor: pointer; width: fit-content; }
+.report-details summary:hover { text-decoration: underline; }
+.report-details[open] summary { color: var(--accent); }
+.report-details .related-reports { clear: both; margin-top: 5px; }
+.related-reports .t-main { font-size: 14px; }
+.title-only { color: var(--muted); font-size: 12px; margin-right: 6px; }
+.event > .title-only { margin-left: 32px; display: block; margin-bottom: 8px; }
+.brief-item { margin: 12px 0; }
+.brief-item .report-details { font-size: 12px; margin-left: 12px; }
+.brief-item .sum-line { margin-bottom: 2px; }
+.reader-off { display: none !important; }
+[data-reader-actions] { display: inline-flex; margin-left: auto; flex-wrap: wrap; gap: 3px; }
+[data-reader-action], [data-reader-filter] {
+  font: inherit; font-size: 12px; background: transparent; border: 1px solid transparent;
+  border-radius: 6px; color: var(--muted); padding: 3px 6px; cursor: pointer;
+}
+[data-reader-filter] { background: var(--card); border-color: var(--line); padding: 5px 12px; font-size: 13px; }
+[data-reader-action]:hover, [data-reader-filter]:hover { border-color: var(--line); color: var(--accent); }
+[data-reader-action][aria-pressed="true"] { color: var(--accent); background: var(--chip); }
+[data-reader-action][aria-pressed="true"]::before { content: "✓ "; }
+[data-reader-filter][aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.reader-read .t-main { color: var(--muted); }
+.reader-read .t-main:hover { color: var(--link); }
+.reader-total { font-variant-numeric: tabular-nums; }
+.paper-meta { margin-top: 6px; }
+.journal-health { padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-size: 13px; }
+.journal-health > div { display: flex; gap: 8px; flex-wrap: wrap; justify-content: space-between; align-items: baseline; }
+.journal-health h2 { margin: 0; font-size: 15px; }
+.journal-health p { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 4px 0 0; color: var(--muted); }
+.journal-health strong { color: var(--fg); }
+#pickFilterNote { margin: 12px 0; }
+
+@media (max-width: 900px) {
+  .jr-main { padding: 0; }
+  .srclist { max-height: 11rem; overflow: auto; }
+  .srclist li { max-width: 100%; }
+  .srcbar-toggle, .srclist label { min-height: 34px; }
+}
+@media (max-width: 620px) {
+  body { padding: 0 12px 32px; }
+  header.site { padding-top: 16px; margin-bottom: 14px; }
+  header.site h1 { font-size: 23px; }
+  .nav-actions { margin-left: 0; }
+  .navlink, .lang-btn, .trivial-btn { padding: 7px 10px; font-size: 13px; min-height: 36px; }
+  .reader-modes { gap: 4px; }
+  [data-reader-action], [data-reader-filter] { min-height: 34px; }
+  [data-reader-filter] { padding: 4px 8px; }
+  .edition-tools > span { flex-basis: 100%; }
+  .top-cols, .pick-cols { grid-template-columns: minmax(0,1fr); }
+  .event, .articles article, .summary, .pick-col, .cat-card { padding: 12px; }
+  .ev-sum, .ev-srcs, .ev-foot, .event > .title-only { margin-left: 0; }
+  .chip { padding: 5px 8px; }
+  .ev-title { font-size: 16px; }
+  .jr-badge { white-space: normal; overflow-wrap: anywhere; }
+  .report-details summary, .story-link { padding: 6px 0; }
+}
+
+/* 浏览器打印或另存 PDF 只输出当前筛选与已展开的内容。 */
+@media print {
+  @page { margin: 15mm; }
+  :root { --bg: white; --card: white; --fg: black; --muted: #444; --line: #ccc; --accent: #792507; --link: #222; --chip: white; }
+  body, .home { max-width: none; margin: 0; padding: 0; font-size: 10pt; }
+  .mainnav, .crumb, .side-col, .srcbar, .edition-tools, [data-reader-actions], .reader-tools,
+  .story-link, .all, .more, .orig, .report-details:not([open]), #pickFilterNote { display: none !important; }
+  .region-body, .cat-grid, .top-cols, .pick-cols { display: block; }
+  .jr-main, header.site { padding: 0 0 8px; margin-bottom: 10px; }
+  .event, .articles article, .cat-card, .pick-col, .summary, .journal-health {
+    border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 8px 0; margin-bottom: 6px;
+  }
+  .event, .articles article, .paper, .pick-item, .brief-item, ul.titles li { break-inside: avoid; }
+  .ev-foot { border: 0; margin-top: 0; padding: 0; }
+  h1, h2, h3, .list-meta { break-after: avoid; }
+  .rank, .logo-ph { background: transparent; color: black; }
+  .ev-title, .articles h3 .t-main { font-size: 12pt; }
+  .t-main, .ev-sum, .sum-line, .excerpt { font-size: 10pt; }
+  time.ts[title] { font-size: 0; }
+  time.ts[title]::after { content: attr(title); font-size: 9pt; }
+}

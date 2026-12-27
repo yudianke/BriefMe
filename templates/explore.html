@@ -1,0 +1,109 @@
+{% import "_macros.html" as m %}<!doctype html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-en="Explore · BriefMe">探索 · BriefMe</title>
+  {{ m.lang_boot() }}
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="explore.css">
+  <link rel="stylesheet" href="stories.css">
+</head>
+<body>
+  <header class="site">
+    <h1>{{ m.t('探索', 'Explore') }}</h1>
+    <p class="meta">
+      {{ m.t('本地收录 %s 篇新闻 · %s 篇论文'|format(totals.news, totals.paper),
+             '%s articles · %s papers in the local archive'|format(totals.news, totals.paper)) }}
+      · {{ m.time_tag(generated_utc) }}
+    </p>
+    {{ m.mainnav('explore') }}
+  </header>
+  <main>
+    <nav id="ex-nav" aria-label="探索工具 / Explore tools">
+      {% for key, zh, en in [
+        ('search','搜索与回看','Archive'), ('updates','本次新增','New arrivals'),
+        ('stories','同题对读与时间线','Compare & track'), ('radar','科研雷达','Research radar'),
+        ('ask','本地问答','Ask BriefMe'), ('saved','收藏','Saved'), ('stats','运行统计','Usage')] %}
+      <button type="button" data-view="{{ key }}" {% if key not in ('stories','stats') %}id="{{ key }}"{% endif %}>{{ m.t(zh, en) }}</button>
+      {% endfor %}
+    </nav>
+    <noscript>{{ m.t('请启用 JavaScript 来搜索本地资料。', 'Enable JavaScript to browse the offline archive.') }}</noscript>
+    <section id="ex-archive" hidden>
+      <div id="ex-scope">
+        <h2 id="ex-heading"></h2>
+        <p id="ex-description"></p>
+        <p id="ex-arrivals" hidden></p>
+        <div id="ex-examples" hidden>
+          <button type="button">{{ m.t('最近一个月有哪些 SLAM 论文？','Which SLAM papers appeared in the past month?') }}</button>
+          <button type="button">{{ m.t('哪些媒体报道了人工智能？','Which outlets covered artificial intelligence?') }}</button>
+        </div>
+        <form id="ex-form" role="search">
+          <div class="ex-querybar">
+            <input type="search" id="ex-query" aria-label="搜索内容 / Query" maxlength="240" autocomplete="off">
+            <button type="submit" class="ex-primary" id="ex-submit"></button>
+          </div>
+          <div class="ex-fields">
+            <label>{{ m.t('资料','Type') }}
+              <select id="ex-kind">
+                <option value="" data-zh="全部" data-en="All"></option>
+                <option value="news" data-zh="新闻" data-en="News"></option>
+                <option value="paper" data-zh="论文" data-en="Papers"></option>
+              </select>
+            </label>
+            <label>{{ m.t('起始日期','From') }}<input type="date" id="ex-from"></label>
+            <label>{{ m.t('截止日期','Through') }}<input type="date" id="ex-to"></label>
+            <label>{{ m.t('阅读状态','Reading') }}
+              <select id="ex-state">
+                <option value="" data-zh="全部" data-en="All"></option>
+                <option value="unread" data-zh="未读" data-en="Unread"></option>
+                <option value="read" data-zh="已读" data-en="Read"></option>
+                <option value="saved" data-zh="已收藏" data-en="Saved"></option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="ex-following">{{ m.t('仅看关注','Following only') }}</label>
+            <button type="reset">{{ m.t('重置筛选','Reset filters') }}</button>
+          </div>
+        </form>
+        <details id="ex-preferences">
+          <summary>{{ m.t('编辑关注词、屏蔽词和科研方向','Edit topics, muted words and research interests') }}</summary>
+          <form id="ex-pref-form">
+            <p>{{ m.t('用逗号分隔词组，命中任一词组即匹配。仅保存在本浏览器，屏蔽词只对探索中的检索生效。',
+                      'Separate phrases with commas. A match on any phrase counts. Saved in this browser. Muting affects Explore results only.') }}</p>
+            <label>{{ m.t('关注词','Follow') }}<input id="ex-follow" type="text" maxlength="500"></label>
+            <label>{{ m.t('屏蔽词','Mute') }}<input id="ex-mute" type="text" maxlength="500"></label>
+            <label>{{ m.t('科研方向','Research topics') }}<input id="ex-interests" type="text" maxlength="500"></label>
+            <button type="submit" class="ex-primary">{{ m.t('保存偏好','Save preferences') }}</button>
+            <span id="ex-pref-status" role="status"></span>
+          </form>
+          <div class="ex-transfer">
+            <p>{{ m.t('可手动把偏好、收藏与已读链接转移到其他设备。导入会合并词组和阅读标记，保留本机已有记录。文件含私人阅读历史，请妥善保管。',
+                      'Transfer preferences, saved links and reading history to another device. Import merges topics and marks with existing records. Keep your private export safe.') }}</p>
+            <button type="button" id="ex-export">{{ m.t('导出 JSON', 'Export JSON') }}</button>
+            <button type="button" id="ex-import">{{ m.t('选择 JSON 并合并', 'Import & merge JSON') }}</button>
+            <input type="file" accept=".json,application/json" id="ex-file" hidden>
+            <span id="ex-transfer-status" role="status"></span>
+          </div>
+        </details>
+      </div>
+      <p id="ex-warning" role="alert" hidden></p>
+      <div class="ex-resultbar">
+        <h3 id="ex-count" role="status"></h3>
+        <button type="button" id="ex-unmute" hidden>{{ m.t('暂时显示屏蔽结果','Include muted results') }}</button>
+      </div>
+      <p id="ex-answer" hidden></p>
+      <div id="ex-results"></div>
+      <button type="button" id="ex-more" hidden>{{ m.t('显示更多','Show more') }}</button>
+    </section>
+    <section id="stories" hidden>{% include 'stories.html' %}</section>
+    <section id="stats" hidden>{% include 'stats.html' %}</section>
+  </main>
+  <script type="application/json" id="ex-manifest">{{ archive|tojson }}</script>
+  <script src="i18n.js"></script>
+  <script src="localtime.js"></script>
+  <script src="reader.js"></script>
+  <script src="explore.js"></script>
+  <script src="stories-data.js"></script>
+  <script src="stories.js"></script>
+</body>
+</html>

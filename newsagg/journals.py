@@ -21,14 +21,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import yaml
@@ -47,9 +51,10 @@ OPENALEX_WORKS = "https://api.openalex.org/works"
 ROWS_PER_PAGE = 500       # Crossref 单页上限 1000，取 500 兼顾响应体积与翻页次数
 MAX_PAGES = 12            # 安全阀：单刊最多翻这么多页（500×12=6000 篇，远超任何刊的 90 天量）
                           # 只为防配置写错时无限翻页，正常绝不会触到
-WORKERS = 5               # 并发抓取的刊数。Crossref 礼貌池限速很宽，5 是保守值
+WORKERS = 3               # 期刊任务数，实际 Crossref 请求并发度和间隔由下方共享控制
 FETCH_EVERY_HOURS = 24    # 论文不按小时更新，一天抓一次足够
 TIMEOUT = 30
+CROSSREF_PAGE_SECONDS = 75  # 包括排队、服务端要求的等待和重试；超出预算留待下轮
 
 
 def _mailto() -> str:
@@ -231,21 +236,108 @@ def fmt_authors(authors: list | None, keep: int = 3) -> str:
     return ", ".join(names) + (" et al." if len(authors) > keep else "")
 
 
-def _get_json(url: str, tries: int = 3) -> dict | None:
+def _retry_after(value: str) -> float:
+    """Retry-After may be a number of seconds or an HTTP date."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 0.0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
+
+
+class _CrossrefGate:
+    """Share request slots and cooldowns across journals, pages and retries."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.active = 0
+        self.capacity = 1
+        self.interval = 1.0
+        self.next_start = 0.0
+        self.last_start = 0.0
+
+    def acquire(self, deadline: float) -> float:
+        with self.condition:
+            while True:
+                now = time.monotonic()
+                if max(now, self.next_start) >= deadline:
+                    raise TimeoutError('Crossref wait exceeds page budget; retry next run')
+                if self.active < self.capacity and now >= self.next_start:
+                    self.active += 1
+                    self.last_start = now
+                    self.next_start = now + self.interval
+                    return min(TIMEOUT, deadline - now)
+                # A response can change both the next admissible time and concurrency.
+                wake = deadline if self.active >= self.capacity else self.next_start
+                self.condition.wait(wake - now)
+
+    def release(self, headers, status: int, attempt: int) -> None:
+        headers = {k.lower(): str(v).strip() for k, v in (headers or {}).items()}
+        with self.condition:
+            self.active -= 1
+            # Respect lower advertised limits. Even with a larger allowance only
+            # use two simultaneous requests and at most four starts per second.
+            concurrency = headers.get('x-concurrency-limit', '')
+            if re.fullmatch(r'[1-9]\d{0,8}', concurrency):
+                self.capacity = min(2, int(concurrency))
+            limit = headers.get('x-rate-limit-limit', '')
+            window = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(ms|s)?',
+                                  headers.get('x-rate-limit-interval', ''), re.I)
+            if window and re.fullmatch(r'[1-9]\d{0,8}', limit):
+                seconds = float(window[1]) / (1000 if (window[2] or '').lower() == 'ms' else 1)
+                if seconds > 0:
+                    self.interval = max(0.25, seconds / int(limit))
+                    self.next_start = max(self.next_start, self.last_start + self.interval)
+            if status in (429, 503):
+                self.capacity = 1
+                delay = max(_retry_after(headers.get('retry-after', '')), 2 ** attempt)
+                self.next_start = max(self.next_start, time.monotonic() + delay)
+            self.condition.notify_all()
+
+
+_CROSSREF_GATE = _CrossrefGate()
+
+
+def _get_json(url: str, tries: int = 3, diagnostics: list | None = None) -> dict | None:
+    gate = _CROSSREF_GATE if urllib.parse.urlsplit(url).hostname == 'api.crossref.org' else None
+    deadline = time.monotonic() + CROSSREF_PAGE_SECONDS
     for i in range(tries):
+        headers, status = {}, 0
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _ua()})
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                return json.loads(r.read().decode("utf-8", "replace"))
-        except Exception:
-            if i == tries - 1:
+            timeout = gate.acquire(deadline) if gate else TIMEOUT
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    headers = getattr(r, 'headers', {})
+                    return json.loads(r.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as error:
+                headers, status = error.headers, error.code
+                error.close()
+                raise
+            finally:
+                if gate:
+                    gate.release(headers, status, i)
+        except Exception as error:
+            if diagnostics is not None:
+                from .health import failure
+                diagnostics.append({**failure(error, url, 'crossref' if gate else 'openalex'),
+                                    'attempt': i + 1})
+            if i == tries - 1 or (400 <= status < 500 and status not in (408, 429)):
                 return None
-            time.sleep(1.5 * (i + 1))
+            if gate and (time.monotonic() >= deadline or gate.next_start >= deadline):
+                return None  # Never shorten Retry-After to fit our own waiting budget.
+            if not (gate and status in (429, 503)):
+                time.sleep(1.5 * (i + 1))
     return None
 
 
 def fetch_journal(j: dict, days: int, stats: dict | None = None) -> list[dict]:
     """抓一本刊在窗口内的论文。返回待入库的 dict 列表。"""
+    stats = stats if stats is not None else {}
+    diagnostics = stats.setdefault("errors", [])
     since_ts = datetime.now(timezone.utc).timestamp() - days * 86400
     since_str = datetime.fromtimestamp(since_ts, timezone.utc).date().isoformat()
     # 按 created（建档时间）而不是 published 过滤与排序：published 的精度因出版商而异，
@@ -265,17 +357,25 @@ def fetch_journal(j: dict, days: int, stats: dict | None = None) -> list[dict]:
             "cursor": cursor,
             "select": "title,abstract,author,published,created,DOI,container-title",
         })
-        data = _get_json(f"{CROSSREF.format(issn=j['issn'])}?{params}")
-        if not data or "message" not in data:
-            # 第一页就失败才算这本刊抓取失败；后续页失败就用已拿到的部分，
-            # 免得一次网络抖动把整本刊的结果丢掉。
+        data = _get_json(f"{CROSSREF.format(issn=j['issn'])}?{params}", diagnostics=diagnostics)
+        try:
+            if not isinstance(data, dict) or not isinstance(data.get('message'), dict):
+                raise ValueError('Crossref missing message object')
+            msg = data['message']
+            if not isinstance(msg.get('items'), list):
+                raise ValueError('Crossref missing items list')
+            page = msg['items']
+            page_total = msg.get('total-results')
+            if page_total is not None and (type(page_total) is not int or page_total < 0):
+                raise ValueError('Crossref invalid total-results')
+            if total is None:
+                total = page_total
+        except ValueError as error:
+            from .health import issue
+            issue(stats, error, CROSSREF.format(issn=j['issn']), 'crossref_page')
             if not items:
-                raise RuntimeError("Crossref 无响应或返回异常")
+                raise RuntimeError('Crossref 无响应或返回异常') from error
             break
-        msg = data["message"]
-        if total is None:
-            total = msg.get("total-results")
-        page = msg.get("items", [])
         items.extend(page)
         cursor = msg.get("next-cursor") or ""
         # 取满了或没有下一页就停
@@ -299,30 +399,35 @@ def fetch_journal(j: dict, days: int, stats: dict | None = None) -> list[dict]:
 
     out, dropped = [], []
     for it in data["message"].get("items", []):
-        title = strip_markup((it.get("title") or [""])[0] or "")
-        doi = (it.get("DOI") or "").strip()
-        pub, used_created = resolve_date(it)
-        if not doi or not pub or pub < since_iso:
-            continue
-        pub_year = (_parts(it.get("published", {}).get("date-parts")) or [None])[0]
-        if used_created and pub_year and pub_year < stale_year:
-            continue
-        why = paper_junk_reason(title)
-        if why:
-            dropped.append({"id": hashlib.sha1(doi.encode()).hexdigest(),
-                            "source": j["id"], "source_name": j["name"],
-                            "title": title, "url": f"https://doi.org/{doi}",
-                            "pattern": why})
-            continue
-        out.append({
-            "id": hashlib.sha1(doi.encode()).hexdigest(),
-            "journal_id": j["id"], "journal_name": j["name"],
-            "discipline": j["discipline"], "sci": bool(j.get("sci")),
-            "title": title, "doi": doi, "url": f"https://doi.org/{doi}",
-            "authors": fmt_authors(it.get("author")),
-            "abstract": clean_abstract(it.get("abstract") or ""),
-            "published_at": pub, "fetched_at": now_iso,
-        })
+        try:
+            title = strip_markup((it.get("title") or [""])[0] or "")
+            doi = (it.get("DOI") or "").strip()
+            pub, used_created = resolve_date(it)
+            if not doi or not pub or pub < since_iso:
+                continue
+            pub_year = (_parts(it.get("published", {}).get("date-parts")) or [None])[0]
+            if used_created and pub_year and pub_year < stale_year:
+                continue
+            why = paper_junk_reason(title)
+            if why:
+                dropped.append({"id": hashlib.sha1(doi.encode()).hexdigest(),
+                                "source": j["id"], "source_name": j["name"],
+                                "title": title, "url": f"https://doi.org/{doi}",
+                                "pattern": why})
+                continue
+            out.append({
+                "id": hashlib.sha1(doi.encode()).hexdigest(),
+                "journal_id": j["id"], "journal_name": j["name"],
+                "discipline": j["discipline"], "sci": bool(j.get("sci")),
+                "title": title, "doi": doi, "url": f"https://doi.org/{doi}",
+                "authors": fmt_authors(it.get("author")),
+                "abstract": clean_abstract(it.get("abstract") or ""),
+                "published_at": pub, "fetched_at": now_iso,
+            })
+        except (AttributeError, TypeError, ValueError, IndexError, OverflowError) as error:
+            from .health import issue
+            issue(stats, error, CROSSREF.format(issn=j['issn']), 'crossref_entry')
+            stats['entries_failed'] = stats.get('entries_failed', 0) + 1
     if dropped:
         # 复用新闻那套留档表：同一个 --dropped 命令就能一起复查，不必再造一套
         db.record_dropped(dropped)
@@ -344,6 +449,27 @@ def _invert(idx: dict | None) -> str:
     return " ".join(pos[k] for k in sorted(pos))
 
 
+def abstract_candidates(papers: list[dict], limit: int, days: int) -> list[dict]:
+    """Round-robin journals, newest first within each; never spend twice on one DOI."""
+    from collections import deque
+    cutoff = db.paper_cutoff(days)
+    groups, seen = {}, set()
+    for p in sorted(papers, key=lambda p: (p['published_at'], p['doi']), reverse=True):
+        doi = p['doi'].lower()
+        if p['abstract'] or p['published_at'] < cutoff or not doi or doi in seen:
+            continue
+        seen.add(doi)
+        groups.setdefault(p['journal_id'], deque()).append(p)
+    queues = deque(groups[k] for k in sorted(groups))
+    out = []
+    while queues and len(out) < max(0, limit):
+        queue = queues.popleft()
+        out.append(queue.popleft())
+        if queue:
+            queues.append(queue)
+    return out
+
+
 def backfill_abstracts(papers: list[dict], limit: int = 260,
                        days: int = db.PAPER_PICK_DAYS) -> int:
     """给没有摘要的论文补摘要。
@@ -357,8 +483,13 @@ def backfill_abstracts(papers: list[dict], limit: int = 260,
     而命中率只有约一成。真正需要摘要的是 Top5 的候选池（同样取最近 days 天），
     把请求花在这批上性价比最高；更早的论文页面上只展示标题和链接，够用。
     """
-    cutoff = db.paper_cutoff(days)
-    todo = [p for p in papers if not p["abstract"] and p["published_at"] >= cutoff][:limit]
+    # Crossref may omit an abstract we already obtained from OpenAlex on a previous run.
+    with db.connect() as conn:
+        known = {r['id']:r['abstract'] for r in conn.execute("SELECT id,abstract FROM papers WHERE abstract<>''")}
+    for p in papers:
+        if not p['abstract'] and known.get(p['id']):
+            p['abstract'] = known[p['id']]
+    todo = abstract_candidates(papers, limit, days)
     if not todo:
         return 0
     n = 0
@@ -419,11 +550,18 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
     """抓全部期刊。返回新增论文数。距上次抓取不足 FETCH_EVERY_HOURS 则跳过。"""
     db.init()
     _, journals = load_journals()
+    from . import health
+    started_at = db.utc_now()
+    all_journals = journals
     with db.connect() as conn:
         states = {r["journal_id"]: dict(r) for r in conn.execute("SELECT * FROM journal_fetch_state")}
     cutoff = db.window_cutoff(FETCH_EVERY_HOURS)
     journals = [j for j in journals if force or j["id"] not in states
                 or states[j["id"]]["error"] or states[j["id"]]["last_success_at"] <= cutoff]
+    pending_ids = {j['id'] for j in journals}
+    for j in all_journals:
+        if j['id'] not in pending_ids:
+            health.record('journal', j, started_at, skipped='successful_within_24h')
     if not journals:
         print(f"  学术期刊：各刊均在 {FETCH_EVERY_HOURS}h 内完整抓取，跳过。")
         return 0
@@ -432,7 +570,11 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
 
     def grab(j):
         st: dict = {}
-        return j, fetch_journal(j, days, st), st, None
+        try:
+            with health.measure(st):
+                return j, fetch_journal(j, days, st), st, None
+        except Exception as error:
+            return j, [], st, error
 
     with ThreadPoolExecutor(max_workers=min(WORKERS, len(journals))) as ex:
         futs = {ex.submit(grab, j): j for j in journals}
@@ -450,6 +592,7 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
         if err is not None:
             print(f"    [ERR] {j['id']:<14} {j['name_en']:<34} 失败: {err}")
             _record_fetch(j["id"], False, str(err))
+            health.record("journal", j, started_at, st, error=err)
             continue
         junk = st.get("junk", 0)
         total_junk += junk
@@ -467,7 +610,18 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
               + (f"，滤除 {junk:>3} 条" if junk else "") + span)
 
     if allp:
-        n_ab = backfill_abstracts(allp)
+        try:
+            n_ab = backfill_abstracts(allp)
+        except Exception as exc:
+            # A broken optional enrichment response must not discard the
+            # Crossref metadata already gathered from every journal.
+            n_ab = 0
+            print(f"    [OpenAlex] 补充摘要失败 ({type(exc).__name__})，保留原有论文数据")
+            for _, rows, stats, _ in results.values():
+                if rows:
+                    stats.setdefault('warnings', []).append(health.failure(exc, stage='openalex_backfill'))
+        with db.connect() as conn:
+            existing_ids = {r[0] for r in conn.execute('SELECT id FROM papers')}
         total_new = db.upsert_papers(allp)
         if n_ab:
             print(f"    OpenAlex 补充摘要 {n_ab} 篇")
@@ -475,6 +629,8 @@ def fetch(days: int = db.PAPER_WINDOW_DAYS, force: bool = False) -> int:
         result = results.get(j["id"])
         if result and result[3] is None:
             _record_fetch(j["id"], bool(result[2].get("complete")), "分页未完整取回，下轮重试")
+            health.record('journal', j, started_at, result[2], fetched=len(result[1]),
+                          inserted=len({p['id'] for p in result[1]} - existing_ids) if allp else 0)
     print(f"  论文新增 {total_new} 篇（本轮取回 {len(allp)} 篇）"
           + (f"，滤除 {total_junk} 条非研究条目" if total_junk else ""))
 

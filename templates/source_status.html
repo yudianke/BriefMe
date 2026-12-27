@@ -1,0 +1,37 @@
+{% import "_macros.html" as m %}<!doctype html>
+<html lang="zh-CN" data-lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>来源状态 · BriefMe</title>{{ m.lang_boot() }}<link rel="stylesheet" href="style.css"></head>
+<body><header class="site">{{ m.mainnav('status') }}
+<h1>{{ m.t('来源状态', 'Source status') }}</h1>
+<p>{{ m.t('页面生成于', 'Page generated') }} {{ m.time_tag(generated_utc) }}</p></header>
+<main class="health-page">
+<p>{{ m.t('完整成功才更新最后成功时间。部分失败仍保留已取回内容；重试成功后，旧错误仍可追溯。',
+ 'Only complete fetches update the last success time. Partial results and previous failures remain recorded.') }}</p>
+<p>{{ m.t('取回数与新增数不同；窗口存量为本次记录时新闻 48 小时（含媒体例外）或论文 90 天的存量。跳过不是失败，未知数量显示为 —。',
+ 'Fetched, new and window counts differ. Window counts are recorded at the attempt time: 48 hours for news (source exceptions apply), 90 days for papers. Skips are not failures; unknown values show —.') }}</p>
+{% set labels = {'success':('成功','Success'), 'empty':('成功，无窗口内内容','Success, no eligible content'), 'partial':('部分完成','Partial'), 'error':('失败','Failed'), 'skipped':('跳过','Skipped'), 'not_run':('尚无本版抓取记录','No fetch history yet')} %}
+{% set reasons = {'cn_only':('本轮仅抓国内来源','China-only run'), 'overseas_probe_failed':('境外网络探测未通过','Overseas connectivity check failed'), 'successful_within_24h':('最近 24 小时已完整抓取','Complete fetch within the last 24 hours')} %}
+{% for s in sources %}<section class="health-source">
+<h2>{{ s.source_name }} <small>({{ s.source_id }})</small></h2>
+<p><strong>{{ m.t(*labels[s.status]) }}</strong> · {{ m.t('最近记录', 'Last record') }}:
+{% if s.finished_at %}{{ m.time_tag(s.finished_at) }}{% else %}—{% endif %} ·
+{{ m.t('最后完整成功', 'Last complete success') }}: {% if s.last_success_at %}{{ m.time_tag(s.last_success_at) }}{% else %}—{% endif %}</p>
+<p>{{ m.t('取回 / 新增 / 窗口存量', 'Fetched / New / In window') }}:
+{{ s.fetched_count if s.fetched_count is not none else '—' }} /
+{{ s.inserted_count if s.inserted_count is not none else '—' }} /
+{{ s.window_count if s.window_count is not none else '—' }}</p>
+{% if s.details.elapsed_seconds is defined %}<p>{{ m.t('本次用时', 'Elapsed') }} {{ s.details.elapsed_seconds }} s</p>{% endif %}
+{% for warning in s.details.warnings or [] %}<p>{{ m.t('提醒', 'Notice') }} · {{ warning.stage }} · {{ warning.message }}</p>{% endfor %}
+{% if s.raw_count is not none %}<p>{{ m.t('原始条目', 'Raw items') }}: {{ s.raw_count }}
+{% if s.expected_count is not none %} / {{ s.expected_count }}{% endif %}</p>{% endif %}
+{% if s.details.skip_reason %}<p>{{ m.t('跳过原因', 'Skip reason') }}: {{ m.t(*reasons.get(s.details.skip_reason, (s.details.skip_reason,s.details.skip_reason))) }}</p>{% endif %}
+{% if s.history %}<details><summary>{{ m.t('最近 5 次记录（更多历史保存在本地数据库）', 'Last 5 records (full history in the local database)') }}</summary>
+{% for h in s.history %}<div class="health-attempt"><p>{{ m.time_tag(h.finished_at) }} · {{ m.t(*labels[h.status]) }}
+· {{ h.fetched_count if h.fetched_count is not none else '—' }} / {{ h.inserted_count if h.inserted_count is not none else '—' }}</p>
+{% if h.details.complete == false and not h.details.errors %}<p>{{ m.t('分页或抓取未完整完成', 'Pagination or fetch incomplete') }}</p>{% endif %}
+{% if h.details.skip_reason %}<p>{{ m.t(*reasons.get(h.details.skip_reason,(h.details.skip_reason,h.details.skip_reason))) }}</p>{% endif %}
+{% for e in h.details.errors or [] %}<p>{{ e.stage }} · {{ e.target }} · {{ e.error_type }}
+{% if e.http_status %} (HTTP {{ e.http_status }}){% endif %}: {{ e.message }}</p>{% endfor %}</div>{% endfor %}
+</details>{% endif %}</section>{% endfor %}</main>
+<script src="reader.js"></script><script src="i18n.js"></script><script src="localtime.js"></script></body></html>

@@ -8,11 +8,12 @@ and generates a web page you can open offline. One command a day, five minutes
 to read. A button in the top-right switches the whole site between 中文 and English.
 
 ```
-Home                 China Top 5 / World Top 5 (one slot per event, not per article)
- ├─ China News       four-column grid of 16 categories, filter by outlet on the left
+Home                 Chinese and overseas media Top 5 (one slot per event, not per article)
+ ├─ Chinese media    four-column grid of 16 categories, filter by outlet on the left
  │   ├─ World Politics   AI event brief + every report in that category
  │   └─ By source    every report in the window grouped by outlet, no AI needed
- ├─ World News       original headline stays; the translation goes underneath
+ ├─ Overseas media   original headline stays; the translation goes underneath
+ ├─ Explore         archive, updates, comparisons, research radar, saved items and usage
  └─ Journals        19 journals across 8 disciplines + five AI picks each for SCI/SSCI
                     (a separate track — it does not touch the news pipeline)
 ```
@@ -30,15 +31,48 @@ cd briefme
 pip install -r requirements.txt
 
 cp .env.example .env      # Windows: copy .env.example .env
-# edit .env and paste in a key for any one AI provider
+# For the lightweight workflow, set GEMINI_API_KEY for a Free Tier project.
 
-python run.py
+python run.py --lite
 ```
 
 The generated page opens automatically when the run finishes. To read it again
 later, double-click `view.bat` — no need to re-run anything.
 
 ---
+
+## Daily reading
+
+| Command | What it does |
+|---|---|
+| `python run.py --preview` or `preview.bat` | Render the last saved edition under `preview/` using a disposable copy of the database. No API requests. |
+| `lite.bat` | Windows launcher for Gemini only, at most four attempts including retries. Refresh the sources, both Top 5 lists and journal picks. Skip bulk translation, classification and category briefs. |
+| `python run.py --lite` | Same Gemini-only policy and default cap. New unclassified stories are in the source and Explore views. |
+| `python run.py --lite --compare --max-requests 5` | At most five attempts in total, including at most one Gemini request to select paired quotations from titles and short excerpts for up to three events. Only exact matches are cached. Local comparisons work without a model. |
+| `python run.py --max-requests 20` | Example cap for a full run. The two event lists take priority when a request budget is configured. Zero disables all model calls. |
+| `python run.py --no-ai --research` | Fetch sources and optional research metadata with no AI. |
+| `python run.py --render-only` | Redraw the primary output at the current time without fetching. Older material remains in Explore. |
+| `python run.py --serve` | Serve the existing site at 127.0.0.1:8791 for consistent cross-page storage. Stop with Ctrl+C. |
+| `python run.py --mobile` or `python run.py --pdf` | Export the existing homepage as a single portable HTML file or PDF. Automatic PDF export requires the development dependencies and a browser. |
+| `./tools/schedule.ps1` | Preview a Windows schedule. Add `-Install -At 08:00 -MaxRequests 4` to register a daily lightweight update while logged in. Manage it in Windows Task Scheduler. |
+
+Use `--no-open` for unattended runs. Unknown options and incompatible combinations fail before network operations.
+
+### Translation retries and results
+
+- On HTTP 503, model calls retry after 5, 15 and 30 seconds. After four consecutive 503s from the same provider and model, its next call waits until 60 seconds have elapsed since the last failure. Retries and recovery calls count toward the request limits. Question answering and quotation selection retain their one-request limit.
+- News titles, paper titles and each `--en` translation task get one recovery pass after their first round. This pass regroups temporary failures, unparseable replies and missing items. It skips saved translations, refusals and items rejected by quality checks. Reaching the request cap stops recovery and preserves completed work.
+- The final summary counts each attempted item once. The success rate is the share of attempted items saved after recovery. Remaining work includes failures and unattempted items, including papers beyond the 300-per-run limit. The next full run picks up pending items still inside the time window.
+
+### Reading and searching
+
+Explore includes date and keyword search, new arrivals since the last Updates visit, a research radar, local question matching, saved items, and usage. Compare & track uses up to six retained editions per media group with related headlines within seven days on either side. Similar titles can be wrong, so original citations stay separate. The local archive can have gaps.
+
+The optional `--research` flag sends search terms from `config/research.yaml` to arXiv and DBLP for a bounded sample of preprints and ICRA, IROS, CVPR and NeurIPS entries. These records appear in Explore and terminal search. DBLP entries with just a year are sorted by first discovery. Successful lookups have a 24-hour cooldown.
+
+The web app uses local search only. Run `python -m newsagg.ask "Which papers discuss visual place recognition?"` for a terminal search. Adding `--ai` explicitly sends the question and up to eight matching titles, snippets, dates and source names to Gemini for one attempt. The CLI falls back to the local results if validation fails.
+
+Reading state and preferences stay in browser storage. Use the JSON export and merge buttons to move them between browsers. Local files may have separate storage per page. The Listen button requires local voices. Both `output/` and `preview/` include a monthly index of historical material, operational status and usage. Use the mobile export to transfer only the front page.
 
 ## How it works
 
@@ -51,13 +85,12 @@ that takes no part in these stages — see the Journals section.)
 | **1. Fetch** | RSS / Google News / per-site parsing for a few outlets | Takes **headline, short excerpt, link** only — never the full article; also filters out non-article pages (see below) |
 | **2. Translate** | English headline → Chinese | The original headline is never modified; the translation is stored in a separate column |
 | **3. Classify** | 1–2 categories per article | Headline first; only reads the excerpt when the headline is not enough |
-| **4. Aggregate** | Picks the Top 5 **events** per region | Several outlets covering one story count as one event; more outlets ranks it higher |
+| **4. Aggregate** | Picks the Top 5 **events** per region | Local clustering and time balancing select up to 90 headlines. Independent sources adjust the final order once |
 | **5. Summarise + render** | One brief per category, then static HTML | Plain static pages, no server required |
 
 Some deliberate trade-offs:
 
-- **Rolling 48-hour window.** The database keeps history, but the pages and the
-  AI input always use the last 48 hours, measured by the outlet's **publication**
+- **Rolling 48-hour window.** The homepage and automatic news pipeline use the last 48 hours, measured by the outlet's **publication**
   time, not when the article was fetched. 48 rather than 24 so the site reads the
   same across time zones — check it before bed and after waking and you still
   won't miss what was published while you slept. Change `WINDOW_HOURS` in
@@ -67,7 +100,7 @@ Some deliberate trade-offs:
 - **Briefs are computed up front**, not on click, so navigation is instant and
   the AI cost stays predictable.
 - **Static output.** `output/` is just HTML — open it in a browser, copy it to a
-  USB stick, or drop it on any static host.
+  USB stick, and keep the archive private.
 - **Non-article pages are dropped before they reach the database.** Google News
   also picks up stock quote pages (`SPYA.N - | Stock Price…`), show and podcast
   pages (`CNN Newsroom`) and topic tags (`Virginia - AP News`) and presents them
@@ -82,14 +115,12 @@ Some deliberate trade-offs:
 
 ## Configuring an AI provider
 
-Put **any one** key in `.env` and it will run. Ten providers are built in, and
-the first one with a key configured is used automatically:
+With a Gemini key configured, the default policy is exclusive to Gemini. Other providers are also supported.
 
 **Reachable from mainland China:** DeepSeek, Zhipu GLM, Qwen, MiniMax
 **Elsewhere:** ChatGPT, Gemini, Grok, Claude, Groq
 
-To control the order, set `AI_PROVIDERS=deepseek,qwen` — the first is primary,
-and the rest are fallbacks.
+To allow multi-provider fallback, explicitly set `BRIEFME_GEMINI_ONLY=0` and an order such as `AI_PROVIDERS=deepseek,qwen`. Other providers may charge for usage.
 
 To add another provider, add one entry to `PROVIDERS` in `newsagg/ai.py`. As long
 as it exposes an OpenAI-compatible endpoint, the URL, environment variable name
@@ -107,42 +138,15 @@ and model name are all it needs:
 > Model names change over time. If you get a "model not found" error, check the
 > provider's docs for the current name and edit that line.
 
-### Free quotas run out
+### Protect the free allowance
 
-Free tiers have a **daily** token cap on top of the per-minute one — Groq's
-`gpt-oss-120b` allows roughly 200k tokens a day. That number is **not in the
-response headers**; it only shows up in the error once you hit it. So the program
-keeps a local per-day tally:
+BriefMe defaults to `gemini-3.5-flash-lite` for Gemini. Confirm the project tier and active limits in [AI Studio](https://aistudio.google.com/rate-limit). The program cannot tell whether billing is enabled. Set `BRIEFME_GEMINI_ONLY=1` to block all other providers even if the Gemini key is missing. Without a Gemini key, auto mode still supports existing deployments using other providers.
 
-```bash
-python -m newsagg.ai --quota
-```
+Optional `BRIEFME_GEMINI_RPD` and `BRIEFME_GEMINI_RPM` settings limit local attempts including retries. Leave unset for no local limit or set to zero to pause. Gemini quotas are shared across the Google project. Requests from other machines and apps are invisible locally. Explicit daily quota errors pause the model until midnight Pacific time, including after a restart.
 
-This prints your per-minute remaining tokens, request quota, and today's
-cumulative usage from this machine.
+`python -m newsagg.ai --quota` reads local counters without a test request. Use `--smoke-test` only for an actual test request. Explore shows seven days of reported usage and time taken. Optionally set `BRIEFME_GEMINI_USD_PER_MILLION` to two comma-separated input and output rates, such as `0,0` for a verified free project. This estimate does not access the bill.
 
-When the daily budget is exhausted the program does **not** sit and wait — it says
-so explicitly ("used X of Y, back in N minutes"), skips that provider, and still
-renders whatever finished. That is deliberately different from per-minute rate
-limiting, where waiting a few seconds does help; waiting out a daily cap would
-just hang for half an hour.
-
-Rough cost per run: about 90k tokens when 200 new articles come in, about 30k when
-only a few dozen do. If you are short on quota, `--no-ai` refreshes just the
-headline lists, and `--manual` hands the AI work to a coding assistant instead.
-
-**News and journals share one daily budget, and news comes first.** The paper
-translations and picks run after every news step, on whatever is left. The initial
-backfill is around a thousand titles, throttled to 300 per run and spread over a few
-runs, with the remaining count printed each time. This ordering matters: running
-papers first exhausted the quota during testing and left the news with no category
-briefs and no Top 5 at all.
-
-When the daily quota does run out, nothing spins. The step stops immediately and says
-so, instead of retrying each remaining batch or category against a limit that will not
-lift until tomorrow, and whatever finished is still rendered.
-
----
+Use `BRIEFME_GEMINI_MODEL` and `BRIEFME_GEMINI_EVENTS_MODEL` for optional model overrides. The OpenAI provider defaults to `gpt-6-luna`. Supported backends use JSON Schema with fallback to plain JSON. Category briefs use up to 40 candidates and can show per-line citations for new editions. Local checks flag some scale and causality errors. Check original reporting for important claims.
 
 ## Run modes
 
@@ -246,9 +250,7 @@ should not substitute another metric while implying otherwise.
 **On how far to trust the five picks.** This step is a *selection* task: the model may
 only choose from the supplied candidates and write one sentence that stays inside the
 title and abstract. Every returned DOI must match a candidate, or the whole batch is
-discarded and the previous picks kept. Roughly 70% of records carry no publisher
-abstract (Nature, the three IEEE titles and *American Psychologist* supply almost
-none), so those are judged on the title alone — the page says so. Journal metrics and
+discarded and the previous picks kept. The page shows the current rate of missing abstracts and marks title-only selections. Journal metrics and
 DOI links are emitted directly by the program, never by the model, so every entry can
 be opened and checked.
 
@@ -422,6 +424,38 @@ those are local artifacts and appear after the first run.
 
 ---
 
+## Repeat runs, abstract enrichment and filters
+
+- **Reuse news Top5:** when a region's candidate content, Chinese translations, prompt and ranking rules are unchanged, reuse its intact, unexpired batch with the original generation time and English text. New, corrected or expired candidates and prompt-version changes trigger generation. Failures retain the previous result and retry next run. Legacy batches without a fingerprint generate once after upgrading. Explicit manual imports replace results and invalidate automatic reuse.
+- **Share abstract lookups:** among papers fetched in this run, rotate through journals with missing abstracts from the last 30 days, newest first within each journal. Unused shares go to the remaining journals. The limit remains 260 papers per run, with existing per-request retries; duplicate DOIs do not consume extra slots, and saved abstracts are reused.
+- **Show filtered counts and empty results:** source-group counts and page totals follow the trivia filter. An empty-result message also appears when sources remain selected but every item is filtered out. Journal filters affect discipline browsing and detail lists; SCI/SSCI picks remain complete, as stated on the journal page.
+
+---
+
+## Source status and offline verification
+
+After a run, open **Source status** in the navigation. Each outlet and journal shows success, empty, partial, failed or skipped status, the last complete success, fetched/new counts and the reading-window count at that attempt. Expand the last five attempts to inspect errors. The `fetch_runs` table retains the full history; later successes do not erase failures. History begins with the first run after this update. Existing journal success timestamps are retained, but past errors cannot be reconstructed. Journal status covers the primary Crossref fetch; OpenAlex enrichment keeps its existing logs.
+
+Development checks require Node.js and the extra dependencies below. Windows uses installed Microsoft Edge; other systems need Playwright Chromium:
+
+```sh
+python -m pip install -r requirements-dev.txt
+# Non-Windows only:
+python -m playwright install chromium
+
+python tools/verify.py
+python tools/verify_snapshot.py --browser
+python tools/check_coverage.py
+```
+
+- `verify.py` runs fixed Python regressions, browser fault fixtures and the real source-filter script: dates, late classification, incomplete AI replies, manual batches, rollover and fetch recovery.
+- `verify_snapshot.py --browser` migrates a temporary copy of the real database, renders the entire site and checks browser reachability, visibility and filters. It verifies the original database and output files remain unchanged. Nonempty news and paper samples are required.
+- `check_coverage.py` reads existing output and the database at the homepage's generation window. Only visible links reachable from the homepage count. Orphan pages, URL comments and hidden elements cannot pass. It exercises each source, none/all and trivia filters. If data changed after generation, render again before checking. Exit codes: 0 passed, 1 problems found, 2 incomplete. Empty sample types are explicitly unverified; an entirely empty sample never passes.
+
+Checks use temporary files and isolated headless browser processes, without reading `.env`, calling live news/AI services or changing your browser preferences. They check local pages, not whether external articles are reachable online. Playwright is a development dependency and is not needed for normal `run.py` use.
+
+---
+
 ## Permissions and privacy
 
 **No administrator rights are required.** A normal `python run.py` is enough and
@@ -430,8 +464,8 @@ will not trigger a UAC prompt.
 | | |
 |---|---|
 | **Reads** | Your system proxy settings (read-only, current user); the API key you put in `.env` |
-| **Writes** | Only `data/`, `output/` and `manual/` inside the project directory — nothing anywhere else |
-| **Network** | Only the news sites, and whichever AI provider you configured in `.env` |
+| **Writes** | Local data, output, manual tasks, previews and temporary test files |
+| **Network** | News feeds, metadata sources and selected AI providers |
 
 **Why it reads the system proxy:** to decide whether outgoing requests should go
 through a proxy. That step is done by the `httpx` / `urllib` standard library, not
@@ -440,17 +474,14 @@ same path. On Windows it reads the current user's `Internet Settings` — the sa
 proxy box you see in Internet Options — and the standard library implementation
 only queries it, never writes to it.
 
-**What it does not do:** it does not modify system settings or the registry, does
-not spawn subprocesses, and does not collect or upload any of your local data.
-The news it fetches stays on your own machine.
+AI features send selected titles, excerpts, prompts and internal IDs to the configured provider. Development checks use temporary files and headless browsers. Scheduled tasks require explicit installation.
 
 **About antivirus software:** a `.py` script run from source is not usually
 flagged. If you package it into an `.exe` yourself with something like
 PyInstaller, you may hit the false positives those packers are known for — that
 comes from the packaging, not from this project's code.
 
-There isn't much code. If you'd rather check for yourself, `newsagg/` is a dozen
-or so plain Python files.
+The Python implementation is in `newsagg/` and browser logic in `templates/`.
 
 ---
 
@@ -461,7 +492,7 @@ or so plain Python files.
 - Every item names its source outlet and links back to the original.
 - Sites with a custom parser have their `robots.txt` checked first; disallowed
   paths are not fetched.
-- Fetched content stays on your own machine. The repository contains no news data.
+- The public repository does not include your local archive.
 - Outlet logos are third-party trademarks and are not distributed with the
   repository. When an image is missing the page falls back to a text badge.
   To add your own, put the files in `logos/` — see the README in that directory.

@@ -4,22 +4,28 @@ from __future__ import annotations
 import calendar
 import re
 import sys
+import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
 import feedparser
+import httpx
 import yaml
 from bs4 import BeautifulSoup
 from dateutil import parser as dateparser
+from feedparser.exceptions import CharacterEncodingOverride
 
 from . import db
-from .models import SOURCE_WINDOW_HOURS, Article
+from .models import SOURCE_WINDOW_HOURS, WINDOW_HOURS, Article
 
 CONFIG = Path(__file__).resolve().parent.parent / "config" / "sources.yaml"
 UA = "Mozilla/5.0 (personal-news-aggregator; RSS reader)"
 FETCH_WORKERS = 6   # 并发抓取的源数；纯网络等待，6 足以把 20 个源重叠掉又不显粗暴
+RSS_TIMEOUT = 15.0
+RSS_SOURCE_SECONDS = 45.0
+NEWS_ROUND_SECONDS = 150.0  # 最后防线：即使单个连接卡住也要让已完成的来源继续进入 AI 和渲染
 
 
 def load_sources() -> list[dict]:
@@ -234,8 +240,41 @@ def clean_title(raw: str, source_name: str) -> str:
     return t.lstrip("-–—|").strip()
 
 
-def fetch_source(src: dict, hours: int = 24, stats: dict | None = None) -> list[Article]:
+class _RSSReader:
+    """Bounded file-like input for feedparser, including the redirect target for relative links."""
+
+    def __init__(self, url: str, deadline: float):
+        self.url = url
+        self.deadline = deadline
+        self.headers = {}
+
+    def read(self) -> bytes:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("RSS source deadline exceeded")
+        with httpx.stream("GET", self.url, headers={"User-Agent": UA}, follow_redirects=True,
+                          timeout=min(RSS_TIMEOUT, remaining)) as response:
+            response.raise_for_status()
+            # feedparser reads this mapping after it has read the bytes.
+            self.headers.update(response.headers)
+            self.headers['content-location'] = urllib.parse.urljoin(
+                str(response.url), response.headers.get('content-location', ''))
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError("RSS source deadline exceeded")
+                body.extend(chunk)
+                if len(body) > 8 * 1024 * 1024:
+                    raise ValueError("RSS feed exceeds 8 MiB")
+            return bytes(body)
+
+
+def fetch_source(src: dict, hours: int = WINDOW_HOURS, stats: dict | None = None) -> list[Article]:
     """抓一个源。stats 若给出，会记下本次滤掉的非新闻页条数（供调用方打印）。"""
+
+    from . import health
+    stats = stats if stats is not None else {}
+    stats.update(complete=True, raw_count=0, requests_ok=0, requests_failed=0)
 
     def drop_junk(arts: list[Article]) -> list[Article]:
         """滤掉非新闻页。被拦下的一律留档，供事后复查是否误杀。"""
@@ -248,42 +287,84 @@ def fetch_source(src: dict, hours: int = 24, stats: dict | None = None) -> list[
                 dropped.append({"id": a.id, "source": a.source, "source_name": a.source_name,
                                 "title": a.title, "url": a.url, "pattern": why})
         if dropped:
-            db.record_dropped(dropped)
+            # During a run only the collector writes SQLite. A timed-out worker
+            # can therefore never write to the database after the run has ended.
+            if '_dropped' in stats:
+                stats['_dropped'].extend(dropped)
+            else:
+                db.record_dropped(dropped)
         if stats is not None:
             stats["junk"] = stats.get("junk", 0) + len(dropped)
         return good
 
+    # Match the display window for every method, including Google News query expansion.
+    src_hours = max(hours, SOURCE_WINDOW_HOURS.get(src["id"], 0))
     if src["method"] == "scrape":
         from .scrapers import SCRAPERS
         fn = SCRAPERS.get(src["id"])
         if not fn:
             raise RuntimeError(f"未注册抓取器：{src['id']}（见 newsagg/scrapers.py）")
-        return drop_junk(fn(src, hours))
+        return drop_junk(fn(src, src_hours, stats=stats))
 
     if src["method"] == "gnews":
-        urls = gnews_urls(src["query"], src["gnews_locale"], hours)
+        urls = gnews_urls(src["query"], src["gnews_locale"], src_hours)
     else:
         urls = src["feeds"]
 
     # 出稿频率低的源用更长的窗口抓（见 models.SOURCE_WINDOW_HOURS）。
     # 必须和展示侧 db._window_sql 用同一张表，否则会出现「抓回来了但页面不显示」
     # 或反过来「页面要显示但根本没抓」的错位。
-    src_hours = max(hours, SOURCE_WINDOW_HOURS.get(src["id"], 0))
     cutoff = datetime.now(timezone.utc).timestamp() - src_hours * 3600
     now_iso = datetime.now(timezone.utc).isoformat()
     out: list[Article] = []
     seen: set[str] = set()
 
+    deadline = time.monotonic() + RSS_SOURCE_SECONDS
     for url in urls:
-        feed = feedparser.parse(url, agent=UA)
+        try:
+            stream = _RSSReader(url, deadline)
+            feed = feedparser.parse(stream, response_headers=stream.headers)
+            status = feed.get('status', 200)
+            if status >= 400:
+                error = RuntimeError(f'HTTP {status}')
+                error.code = status
+                raise error
+            if (feed.get('bozo') and feed.get('version') and feed.entries
+                    and isinstance(feed.get('bozo_exception'), CharacterEncodingOverride)):
+                # A valid feed decoded with an alternate charset still yielded its entries.
+                warning = health.failure(feed.bozo_exception, url, 'rss_parse')
+                stats.setdefault('warnings', []).append(warning)
+                stats['requests_ok'] += 1
+            elif feed.get('bozo'):
+                health.issue(stats, feed.get('bozo_exception') or ValueError('Invalid feed'), url, 'rss_parse')
+                stats['requests_failed'] += 1
+            elif not feed.get('version') and not feed.entries:
+                raise ValueError('Response is not a recognized RSS/Atom feed')
+            else:
+                stats['requests_ok'] += 1
+        except Exception as error:
+            health.issue(stats, error, url, 'rss_fetch')
+            stats['requests_failed'] += 1
+            if time.monotonic() >= deadline:
+                break
+            continue
+        stats['raw_count'] += len(feed.entries)
         for e in feed.entries:
-            link = e.get("link", "").strip()
-            title = clean_title(e.get("title", ""), src["name"])
-            # 标题为空的条目是 Google News 的脏数据，丢弃
-            if not link or not title or link in seen:
-                continue
-            dt = entry_datetime(e)
-            if dt is None or dt.timestamp() < cutoff:
+            try:
+                link = e.get("link", "").strip()
+                title = clean_title(e.get("title", ""), src["name"])
+                # 空壳标题仍按既有清洗规则丢弃；损坏条目单独记录。
+                if not link or not title or link in seen:
+                    continue
+                dt = entry_datetime(e)
+                if dt is None:
+                    raise ValueError('Missing or invalid publication date')
+                if dt.timestamp() < cutoff:
+                    continue
+                excerpt = clean_excerpt(e.get("summary", ""), title=title)
+            except Exception as error:
+                health.issue(stats, error, url, 'rss_entry')
+                stats['entries_failed'] = stats.get('entries_failed', 0) + 1
                 continue
             seen.add(link)
             out.append(Article(
@@ -294,7 +375,7 @@ def fetch_source(src: dict, hours: int = 24, stats: dict | None = None) -> list[
                 url=link,
                 lang=src["lang"],
                 published_at=dt.isoformat(),
-                excerpt=clean_excerpt(e.get("summary", ""), title=title),
+                excerpt=excerpt,
                 fetched_at=now_iso,
             ))
     return drop_junk(out)
@@ -320,8 +401,6 @@ def probe_overseas(timeout: float = 10.0) -> bool:
     超时给到 10 秒是留给高峰期较慢的代理；真的连不上时才会等满。
     误判仍有可能（例如代理极慢），此时用 run.py --all 强制抓取。
     """
-    import httpx
-
     def hit(url: str) -> bool:
         try:
             with httpx.Client(trust_env=True, timeout=timeout,
@@ -334,17 +413,62 @@ def probe_overseas(timeout: float = 10.0) -> bool:
     # 并发探测：连得上时任一成功即返回；连不上时总耗时也只是单个超时，
     # 而不是各 URL 超时之和——这段等待正好落在「没有代理的国内用户」身上，
     # 串行会让他们每次都白等一倍时间。
-    with ThreadPoolExecutor(max_workers=len(PROBE_URLS)) as ex:
+    ex = ThreadPoolExecutor(max_workers=len(PROBE_URLS))
+    try:
         futs = [ex.submit(hit, u) for u in PROBE_URLS]
-        for f in as_completed(futs):
+        for f in as_completed(futs, timeout=timeout):
             if f.result():
                 return True
+    except FuturesTimeout:
+        return False
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return False
 
 
-def run(hours: int = 24, cn_only: bool = False, skip_probe: bool = False) -> bool:
+def _completed_sources(sources: list[dict], hours: int):
+    """Yield completed sources immediately; discard late workers without any database writes."""
+    from . import health
+
+    def grab(src, stats):
+        with health.measure(stats):
+            try:
+                return src, fetch_source(src, hours, stats), stats, None
+            except Exception as error:
+                return src, [], stats, error
+
+    pool = ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(sources) or 1))
+    pending = {}
+    try:
+        for src in sources:
+            stats = {'_dropped': []}
+            pending[pool.submit(grab, src, stats)] = src, stats
+        try:
+            for future in as_completed(pending, timeout=NEWS_ROUND_SECONDS):
+                pending.pop(future)
+                yield future.result()
+        except FuturesTimeout:
+            # A few tasks may have finished during an SQLite write. Keep those too.
+            for future, (src, stats) in pending.items():
+                if future.done():
+                    yield future.result()
+                else:
+                    future.cancel()
+                    # Don't read mutable diagnostics while a worker may still be updating them.
+                    end = db.utc_now()
+                    start = stats.get('started_at') or end
+                    elapsed = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+                    timing = dict(started_at=start, finished_at=end, elapsed_seconds=round(elapsed, 3))
+                    yield src, [], timing, TimeoutError('News round deadline exceeded')
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def run(hours: int = WINDOW_HOURS, cn_only: bool = False, skip_probe: bool = False) -> bool:
     db.init()
     sources = load_sources()
+    from . import health
+    started_at = db.utc_now()
 
     # 决定是否抓境外源
     if cn_only:
@@ -364,6 +488,8 @@ def run(hours: int = 24, cn_only: bool = False, skip_probe: bool = False) -> boo
     if not overseas_ok:
         skipped = [s for s in sources if s["region"] != "china"]
         sources = [s for s in sources if s["region"] == "china"]
+        for source in skipped:
+            health.record('news', source, started_at, skipped='cn_only' if cn_only else 'overseas_probe_failed')
         if skipped:
             print(f"       跳过 {len(skipped)} 个境外源："
                   f"{'、'.join(s['name'] for s in skipped[:6])}"
@@ -372,34 +498,21 @@ def run(hours: int = 24, cn_only: bool = False, skip_probe: bool = False) -> boo
     total_new, total_junk = 0, 0
     print(f"抓取窗口：过去 {hours} 小时\n" + "-" * 48)
 
-    # 并发抓取：这一步是纯网络等待，各源互不相关，串行纯属浪费。
-    # 只并发「取」，写库仍在主线程按源顺序进行——SQLite 多写容易撞锁，
-    # 而且顺序输出才能让日志保持和 sources.yaml 一致、便于对照。
-    # 并发度取 6：足以把 20 个源的等待重叠掉，又不至于对 Google News 造成突发压力。
-    def grab(src: dict):
-        stats: dict = {}
-        return src, fetch_source(src, hours, stats), stats, None
-
-    results: dict[str, tuple] = {}
-    with ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(sources) or 1)) as ex:
-        futs = {ex.submit(grab, s): s for s in sources}
-        for f in as_completed(futs):
-            s = futs[f]
-            try:
-                results[s["id"]] = f.result()
-            except Exception as exc:            # 单源失败不阻塞整体
-                results[s["id"]] = (s, [], {}, exc)
-
-    for src in sources:                          # 按配置顺序输出与写库
-        _, articles, stats, err = results.get(src["id"], (src, [], {}, None))
+    # 只并发取数，主线程按完成顺序落库。慢源不会阻塞其他来源保存。
+    for src, articles, stats, err in _completed_sources(sources, hours):
+        dropped = stats.pop('_dropped', [])
+        if dropped:
+            db.record_dropped(dropped)
         if err is not None:
+            health.record("news", src, started_at, stats, error=err)
             print(f"[ERR] {src['id']:<9} {src['name']:<8} 失败: {err}")
             continue
         junk = stats.get("junk", 0)
         total_junk += junk
         new = db.upsert_articles(articles)
         total_new += new
-        status = "OK " if articles else "空  "
+        health.record('news', src, started_at, stats, fetched=len(articles), inserted=new)
+        status = ("OK " if articles else "空  ") if stats.get('complete', True) else ("部分" if articles else "ERR")
         print(f"[{status}] {src['id']:<9} {src['name']:<8} "
               f"取到 {len(articles):>3} 条，新增 {new:>3}"
               f"{f'，滤除 {junk:>2} 条非新闻页' if junk else ''}  ({src['method']})")
@@ -502,5 +615,5 @@ if __name__ == "__main__":
         i = sys.argv.index("--out") if "--out" in sys.argv else -1
         show_dropped(sys.argv[i + 1] if i >= 0 and i + 1 < len(sys.argv) else None)
     else:
-        hrs = int(sys.argv[1]) if len(sys.argv) > 1 else 24
+        hrs = int(sys.argv[1]) if len(sys.argv) > 1 else WINDOW_HOURS
         run(hrs)

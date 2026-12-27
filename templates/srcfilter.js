@@ -89,16 +89,19 @@
     sections.forEach(function (sec) {
       var ok = !!set[sec.dataset.source];
       sec.hidden = !ok;
-      if (!ok) return;
       // 期刊页的条目是 .paper，按来源页是带 data-trivial 的 li；
       // 后者还要受「隐藏琐碎新闻」开关影响，所以逐条算而不是直接取长度。
       var items = sec.querySelectorAll('.paper, li[data-trivial]');
-      if (!items.length) { visiblePapers += sec.querySelectorAll('li').length; return; }
+      if (!items.length) items = sec.querySelectorAll('li');
+      var groupCount = 0;
       [].forEach.call(items, function (it) {
-        var show = !(trivialOn && it.dataset.trivial === '1');
+        var show = ok && !(trivialOn && it.dataset.trivial === '1');
         it.hidden = !show;
-        if (show) visiblePapers++;
+        if (show) groupCount++;
       });
+      var groupBadge = sec.querySelector('.count');
+      if (groupBadge) groupBadge.textContent = groupCount;
+      visiblePapers += groupCount;
     });
     if (sections.length && artCount) artCount.textContent = visiblePapers;
 
@@ -111,7 +114,20 @@
     });
     if (artCount && !sections.length) artCount.textContent = visibleArts;
 
-    if (allHidden) allHidden.hidden = on !== 0;
+    var visibleResults = sections.length ? visiblePapers : articles.length ? visibleArts :
+                         cards.filter(function (c) { return !c.hidden; }).length;
+    if (allHidden) {
+      allHidden.hidden = visibleResults > 0 || boxes.length === 0;
+      if (on === 0) {
+        setText(allHidden,
+          isJournals ? '已取消勾选全部期刊，请至少选择一本。' : '已取消勾选全部来源，请至少选择一家媒体。',
+          isJournals ? 'All journals are unchecked. Select at least one.' : 'All sources are unchecked. Select at least one.');
+      } else {
+        setText(allHidden,
+          isJournals ? '当前筛选下没有论文，请调整期刊选择。' : '当前筛选下没有新闻，请调整来源或关闭琐碎新闻过滤。',
+          isJournals ? 'No papers match these filters. Adjust your journal selection.' : 'No news matches these filters. Adjust sources or turn off the trivia filter.');
+      }
+    }
     // 这几处文本由 JS 现算，模板管不到，所以用 NA.setText 一次写入中英两份
     if (tip) {
       var sel = on + '/' + boxes.length;

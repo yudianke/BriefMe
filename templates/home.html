@@ -7,9 +7,9 @@
   {{ m.lang_boot() }}
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="home">
   <header class="site">
-    <h1>{{ m.t('每日新闻', 'BriefMe') }}</h1>
+    <h1>BriefMe <span class="edition">{{ m.t('每日简讯', 'Daily briefing') }}</span></h1>
     <p class="meta">
       {{ m.t('过去 %d 小时 · 更新于'|format(window_hours),
              'Past %d hours · updated'|format(window_hours)) }}
@@ -18,6 +18,16 @@
     {{ m.mainnav('home') }}
   </header>
 
+  <main>
+  <div class="edition-tools">
+    <span>{{ m.t('按媒体所在地分栏，报道可涉及全球。', 'Stories are grouped by outlet location and can cover any country.') }}</span>
+    <div class="listen-tools" hidden>
+      <button type="button" class="lang-btn" id="listenBrief" aria-pressed="false">{{ m.t('听简报', 'Listen') }}</button>
+      <span id="listenStatus" role="status"></span>
+    </div>
+    <a href="explore.html#updates">{{ m.t('查看新进展 →', 'See updates →') }}</a>
+    <a href="explore.html#saved">{{ m.t('我的收藏 →', 'My reading list →') }}</a>
+  </div>
   <div class="top-cols">
     {% for r in region_keys %}
     <section class="top-col">
@@ -28,6 +38,14 @@
       </h2>
 
       {% if home[r].events %}
+        <p class="list-meta">
+          {{ m.t('榜单生成于', 'List generated') }} {{ m.time_tag(home[r].events[0].generated_at) }}
+          {% if home[r].candidate_count is number %}
+          · {{ m.t('当前候选 %d / %d 篇'|format(home[r].candidate_count, home[r].total),
+                    'Current candidates: %d of %d'|format(home[r].candidate_count, home[r].total)) }}
+          {% endif %}
+          · {{ m.t('依据标题和可用摘录', 'Headlines and available excerpts') }}
+        </p>
         <ol class="events">
           {% for e in home[r].events %}
           <li class="event">
@@ -35,8 +53,10 @@
               <span class="rank">{{ loop.index }}</span>
               <h3 class="ev-title">{{ m.t(e.title, e.title_en) }}</h3>
             </div>
-            <p class="sum-note">{{ m.t("榜单生成于", "List generated") }} {{ m.time_tag(e.generated_at) }}</p>
             {% if e.summary %}<p class="ev-sum">{{ m.t(e.summary, e.summary_en) }}</p>{% endif %}
+            {% if e.articles and not (e.articles | selectattr('excerpt') | list) %}
+            <span class="title-only">{{ m.t('仅依据标题', 'Headlines only') }}</span>
+            {% endif %}
             {# 计数与徽章都按「媒体」而非「文章」：排序权重看的是来源多样性，
                显示成篇数会让读者看不出这一点，同一家重复出现也没有信息量。 #}
             <div class="ev-srcs">
@@ -50,6 +70,16 @@
                  title="{{ a.title }}">{{ m.source_mark(a, 'xs') }}</a>
               {% endfor %}
             </div>
+            <div class="ev-foot">
+              <a class="story-link" href="explore.html?story={{ e.id|urlencode if e.id else r ~ '-' ~ loop.index }}#stories">{{ m.t('事件时间线 →', 'Timeline →') }}</a>
+              {% if e.articles %}
+              <details class="report-details">
+                <summary>{{ m.t('全部相关报道（%d）'|format(e.articles|length),
+                                 'All related reports (%d)'|format(e.articles|length)) }}</summary>
+                {{ m.report_list(e.articles) }}
+              </details>
+              {% endif %}
+            </div>
           </li>
           {% endfor %}
         </ol>
@@ -58,7 +88,7 @@
                                 'Top 5 events not generated yet — showing the latest reports.') }}</p>
         <ul class="titles">
           {% for a in home[r].fallback %}
-          <li>{{ m.title_block(a) }}{{ m.meta_line(a) }}</li>
+          <li data-reader-url>{{ m.title_block(a) }}{{ m.meta_line(a) }}</li>
           {% endfor %}
         </ul>
       {% else %}
@@ -68,8 +98,10 @@
     </section>
     {% endfor %}
   </div>
+  </main>
 
   <script src="i18n.js"></script>
   <script src="localtime.js"></script>
+  <script src="reader.js"></script>
 </body>
 </html>

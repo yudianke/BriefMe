@@ -9,12 +9,14 @@ from __future__ import annotations
 
 
 from . import db, extract
-from .ai import complete, dump_bad, is_daily_limit, parse_items, short_id
-from .models import CATEGORIES, FALLBACK_CATEGORY
+from .ai import complete, dump_bad, is_daily_limit, limit_reason, parse_items, short_id
+from .models import CATEGORIES, FALLBACK_CATEGORY, WINDOW_HOURS
+from .quality import batch_schema, response_blocked
 
 BATCH = 30        # 第一级每批标题数
 BATCH2 = 10       # 第二级带正文，单批更小
 MAX_TOK = 1800
+_CATEGORY_LIST = {"type": "array", "items": {"type": "string", "enum": CATEGORIES}}
 
 _SYSTEM1 = (
     "你是新闻分类助手。仅根据标题，把每篇新闻归入 1-2 个最贴切的主题分类。"
@@ -31,7 +33,7 @@ _SYSTEM2 = (
 )
 
 
-def _unclassified(hours: int = 24) -> list:
+def _unclassified(hours: int = WINDOW_HOURS) -> list:
     rows = db.recent_articles(hours)
     with db.connect() as conn:
         done = {r[0] for r in conn.execute("SELECT DISTINCT article_id FROM article_categories")}
@@ -42,16 +44,15 @@ def _save(article_id: str, cats: list[str]) -> int:
     n = 0
     now = db.utc_now()
     with db.connect() as conn:
-        for c in cats:
+        for c in dict.fromkeys(cats):
             if c in CATEGORIES:
-                conn.execute(
+                n += conn.execute(
                     "INSERT OR IGNORE INTO article_categories(article_id,category,classified_at) VALUES(?,?,?)",
-                    (article_id, c, now))
-                n += 1
+                    (article_id, c, now)).rowcount
     return n
 
 
-def classify(hours: int = 24) -> int:
+def classify(hours: int = WINDOW_HOURS) -> int:
     db.init()
     rows = _unclassified(hours)
     if not rows:
@@ -69,13 +70,19 @@ def classify(hours: int = 24) -> int:
         user = (f"可用分类：{cats_str}\n\n"
                 f"每行是「短ID<tab>标题」，为每篇返回分类；判不准的标 uncertain：\n{listing}")
         try:
-            text = complete("classify", _SYSTEM1, user, max_tokens=MAX_TOK,
-                            temperature=0, json_out=True).text
+            result = complete("classify", _SYSTEM1, user, max_tokens=MAX_TOK,
+                              temperature=0, json_out=True,
+                              schema=batch_schema(key="assignments", categories=_CATEGORY_LIST,
+                                                  uncertain={"type": "boolean"}))
+            if response_blocked(result):
+                print(f"  [分类批 {i//BATCH + 1}] 服务拒答，保留待分类状态。")
+                continue
+            text = result.text or ""
         except Exception as e:
             # 日额度耗尽时后面每一批都会同样失败，接着循环只是刷屏
             if is_daily_limit(e):
-                print(f"  分类因当日额度耗尽中止，已处理 {i} 篇，明日续。")
-                break
+                print(f"  {limit_reason(e)}分类已处理 {i} 篇。")
+                return total
             print(f"  [分类批 {i//BATCH + 1} 失败] {type(e).__name__}: {e}")
             continue
         # parse_items：整段 JSON 坏掉时逐条抢救，一条坏数据不该让整批 30 篇
@@ -83,7 +90,11 @@ def classify(hours: int = 24) -> int:
         items = parse_items(text, "assignments")
         got = {short_id(a): a for a in items}
         for short, row in id_map.items():
-            a = got.get(short) or {}
+            a = got.get(short)
+            # Missing IDs are transport/model omissions, not evidence that more
+            # article text is needed. Leave these for a future first-pass batch.
+            if not a or ("categories" not in a and not a.get("uncertain")):
+                continue
             cats = [c for c in (a.get("categories") or []) if c in CATEGORIES]
             if a.get("uncertain") or not cats:
                 uncertain.append(row)          # 交给第二级，不强行分类
@@ -117,14 +128,19 @@ def classify(hours: int = 24) -> int:
         # 留给下一轮重判，避免被永久定成「社会」。
         text = ""
         try:
-            text = complete("classify", _SYSTEM2, user, max_tokens=MAX_TOK,
-                            temperature=0, json_out=True).text
+            result = complete("classify", _SYSTEM2, user, max_tokens=MAX_TOK,
+                              temperature=0, json_out=True,
+                              schema=batch_schema(key="assignments", categories=_CATEGORY_LIST))
+            if response_blocked(result):
+                print(f"  [二级批 {i//BATCH2 + 1}] 服务拒答，保留待分类状态。")
+                continue
+            text = result.text or ""
             items = parse_items(text, "assignments")
-            got = {short_id(a): a for a in items}
+            got = {short_id(a): a for a in items if "categories" in a}
         except Exception as e:
             # 日额度耗尽：直接跳出，**不要**落到下面的兜底分类。
             if is_daily_limit(e):
-                print(f"  二级分类因当日额度耗尽中止，剩余 {len(uncertain) - i} 篇留待明日重判。")
+                print(f"  {limit_reason(e)}二级分类剩余 {len(uncertain) - i} 篇待重判。")
                 break
             print(f"  [二级批 {i//BATCH2 + 1} 失败] {type(e).__name__}: {e}")
             got = {}
