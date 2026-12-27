@@ -159,11 +159,24 @@
 
   let view = selected ? 'timeline' : 'compare';
   const views = document.querySelectorAll('[data-story-view]');
+  // Use the same sample for each list marker and the two columns. A cached
+  // Gemini excerpt is optional and says nothing about the current filter.
+  function reports(story) {
+    const ids = related.checked ? story.linked.concat(story.related) : story.linked;
+    return ids.map(id => data.articles[id]).filter(Boolean);
+  }
+
+  function coverage(story) {
+    const rows = reports(story);
+    if (!rows.length) return 'empty';
+    return rows.some(a => a.region === 'china') && rows.some(a => a.region === 'world')
+      ? 'both' : 'single';
+  }
+
   function paint() {
     const story = data.stories.find(s => s.id === choose.value);
     if (!story) return;
-    const ids = related.checked ? story.linked.concat(story.related) : story.linked;
-    const rows = ids.map(id => data.articles[id]).sort((a, b) =>
+    const rows = reports(story).sort((a, b) =>
       b.published_at.localeCompare(a.published_at));
     const delta = rows.filter(a => a.fetched_at > story.previous && a.fetched_at <= story.at).length;
     const later = rows.filter(a => a.fetched_at > story.at).length;
@@ -193,8 +206,9 @@
     byId('story-status').textContent = tr(
       '各组保留最近 ' + data.limit + ' 期供对读，查找榜单前后 ' + data.days + ' 天内的相关报道。',
       'Browse up to ' + data.limit + ' editions per group. Related coverage spans ±' + data.days + ' days around each edition.');
-    const notes = [tr(story.linked.length + ' 篇榜单引用，' + (ids.length - story.linked.length) + ' 篇标题匹配。',
-      story.linked.length + ' original links, ' + (ids.length - story.linked.length) + ' title matches.')];
+    const linked = rows.filter(a => story.linked.includes(a.id)).length;
+    const notes = [tr(linked + ' 篇榜单引用，' + (rows.length - linked) + ' 篇标题匹配。',
+      linked + ' original links, ' + (rows.length - linked) + ' title matches.')];
     if (story.coverage === 'gap') notes.push(tr('采集记录有超过 ' + data.window + ' 小时的间隔，报道可能不全。',
       'A collection gap exceeds ' + data.window + ' hours. Coverage may be incomplete.'));
     if (story.coverage === 'unknown') notes.push(tr('缺少该时段采集记录。', 'No collection log for this period.'));
@@ -216,24 +230,47 @@
       return;
     }
     const key = choose.value || selected;
-    choose.replaceChildren();
+    const marks = {
+      both: ['↔', tr('双方报道', 'Both sides')],
+      single: ['—', tr('单方报道', 'One side')],
+      empty: ['∅', tr('暂无报道', 'No reports')]
+    };
+    const counts = {both: 0, single: 0, empty: 0};
+    choose.querySelectorAll('optgroup').forEach(group => group.remove());
     for (const current of [true, false]) {
       const group = el('optgroup');
       group.label = current ? tr('各组最近一期', 'Latest saved editions') : tr('往期回顾', 'Earlier editions');
       for (const s of data.stories.filter(s => s.latest === current)) {
         const pairMark = s.comparison ? tr('〈选摘〉', '[Gemini] ') : '';
-        const option = el('option', '', pairMark + stamp(s.at, true) + ' · ' + region(s.region) + ' #' + s.rank + '  ' + title(s));
+        const label = pairMark + stamp(s.at, true) + ' · ' + region(s.region) + ' #' + s.rank + '  ' + title(s);
+        const kind = coverage(s);
+        counts[kind]++;
+        const [symbol, description] = marks[kind];
+        const option = el('option');
+        option.dataset.coverage = kind;
+        option.setAttribute('aria-label', label + ' · ' + description);
+        // Text also works in native pickers without customizable select support.
+        option.append(el('span', 'story-option-label', label), ' ', el('span', 'story-mark ' + kind, symbol));
         option.value = s.id;
         option.selected = key === s.id || (s.latest && key === s.region + '-' + s.rank);
         group.append(option);
       }
       if (group.childElementCount) choose.append(group);
     }
+    const legend = byId('story-key');
+    legend.replaceChildren();
+    for (const [kind, [symbol, description]] of Object.entries(marks)) {
+      if (kind === 'empty' && !counts.empty) continue;
+      const item = el('span');
+      item.append(el('span', 'story-mark ' + kind, symbol), description + ' ' + counts[kind]);
+      legend.append(item);
+    }
+    legend.hidden = false;
     choose.disabled = false;
     paint();
   }
   choose.addEventListener('change', paint);
-  related.addEventListener('change', paint);
+  related.addEventListener('change', populate);
   for (const btn of views) btn.addEventListener('click', () => {
     view = btn.dataset.storyView;
     paint();

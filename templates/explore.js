@@ -331,7 +331,7 @@
   }
   function activate() {
     const key = location.hash.slice(1);
-    view = tabs.some(tab => tab.dataset.view === key) ? key : 'search';
+    view = tabs.some(tab => tab.dataset.view === key) ? key : tabs[0].dataset.view;
     tabs.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.view === view)));
     $('stories').hidden = view !== 'stories';
     $('stats').hidden = view !== 'stats';

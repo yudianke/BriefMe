@@ -22,8 +22,8 @@
   <main>
     <nav id="ex-nav" aria-label="探索工具 / Explore tools">
       {% for key, zh, en in [
-        ('search','搜索与回看','Archive'), ('updates','本次新增','New arrivals'),
-        ('stories','同题对读与时间线','Compare & track'), ('radar','科研雷达','Research radar'),
+        ('stories','同题对读与时间线','Compare & track'), ('search','搜索与回看','Archive'),
+        ('updates','本次新增','New arrivals'), ('radar','科研雷达','Research radar'),
         ('ask','本地问答','Ask BriefMe'), ('saved','收藏','Saved'), ('stats','运行统计','Usage')] %}
       <button type="button" data-view="{{ key }}" {% if key not in ('stories','stats') %}id="{{ key }}"{% endif %}>{{ m.t(zh, en) }}</button>
       {% endfor %}

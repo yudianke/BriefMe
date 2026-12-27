@@ -29,12 +29,14 @@ header.site h1 { margin: 0 0 4px; font-size: 27px; letter-spacing: -.01em; }
   padding: 7px 18px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--card); text-decoration: none; color: var(--fg); font-size: 14px;
 }
-.navlink.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.navlink.active { background: var(--accent); border-color: var(--accent); color: var(--bg); }
 .crumb {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 8px;
   font-size: 13px; color: var(--muted); margin-bottom: 8px;
 }
 .crumb a { text-decoration: none; }
+.crumb > .navlink { margin-left: auto; }
+.crumb .nav-actions { margin-left: 0; }
 
 /* ---------- 中 / EN 双语显隐 ----------
    中英两份文本都写在 HTML 里，这里只决定露出哪一份：
@@ -43,12 +45,13 @@ header.site h1 { margin: 0 0 4px; font-size: 27px; letter-spacing: -.01em; }
 html[data-lang="en"] .i18n-zh { display: none; }
 html:not([data-lang="en"]) .i18n-en { display: none; }
 
-/* 右上角按钮组：语言切换 + 隐藏琐碎新闻 */
+/* 右侧操作区：筛选、来源状态、打印和语言切换 */
 .nav-actions {
   margin-left: auto; flex: 0 0 auto;
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; justify-content: flex-end; gap: 6px;
 }
-.lang-btn {
+.nav-actions > * { line-height: 1.4; }
+:where(.nav-actions) .navlink, .lang-btn {
   padding: 7px 13px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--card); color: var(--muted);
   font-size: 13px; cursor: pointer; font-family: inherit; white-space: nowrap;
@@ -364,6 +367,7 @@ code { background: var(--chip); padding: 1px 6px; border-radius: 4px; font-size:
 #pickFilterNote { margin: 12px 0; }
 
 @media (max-width: 900px) {
+  .crumb .nav-actions { margin-left: auto; }
   .jr-main { padding: 0; }
   .srclist { max-height: 11rem; overflow: auto; }
   .srclist li { max-width: 100%; }
@@ -373,7 +377,6 @@ code { background: var(--chip); padding: 1px 6px; border-radius: 4px; font-size:
   body { padding: 0 12px 32px; }
   header.site { padding-top: 16px; margin-bottom: 14px; }
   header.site h1 { font-size: 23px; }
-  .nav-actions { margin-left: 0; }
   .navlink, .lang-btn, .trivial-btn { padding: 7px 10px; font-size: 13px; min-height: 36px; }
   .reader-modes { gap: 4px; }
   [data-reader-action], [data-reader-filter] { min-height: 34px; }
@@ -386,6 +389,10 @@ code { background: var(--chip); padding: 1px 6px; border-radius: 4px; font-size:
   .ev-title { font-size: 16px; }
   .jr-badge { white-space: normal; overflow-wrap: anywhere; }
   .report-details summary, .story-link { padding: 6px 0; }
+}
+@media (max-width: 375px) {
+  .nav-actions { gap: 4px; }
+  .nav-actions > * { font-size: 12px; padding-inline: 6px; }
 }
 
 /* 浏览器打印或另存 PDF 只输出当前筛选与已展开的内容。 */

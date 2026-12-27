@@ -46,6 +46,68 @@ class ExploreTests(unittest.TestCase):
             shutil.copyfile(render.TEMPLATES / name, self.out / name)
         return self.out / 'explore.html'
 
+    def test_main_navigation_and_action_order(self):
+        macros = render._env().get_template('_macros.html').module
+        nav = BeautifulSoup(str(macros.mainnav('world', macros.trivial_btn())), 'html.parser')
+        self.assertEqual([a['href'] for a in nav.select('.mainnav > a')],
+                         ['index.html', 'region-china.html', 'region-world.html',
+                          'explore.html', 'journals.html'])
+        self.assertIsNotNone(nav.select_one(
+            '.nav-actions > #trivialToggle + a[href="source-status.html"] + [data-reader-print] + #langToggle'))
+
+    def test_story_markers_follow_visible_reports(self):
+        from playwright.sync_api import sync_playwright, expect
+        uri = self.write().as_uri()
+        articles = {k: dict(id=k, region=k, source=k, source_name=k, title=k,
+                            url='https://test.example/' + k, published_at=RECENT, fetched_at=RECENT)
+                    for k in ('china', 'world')}
+        current = dict(id='first', latest=True, rank=1, region='china', at=STAMP, title='新闻',
+                       linked=['china'], related=[])
+        archived = dict(current, id='past', latest=False, at=RECENT, title='长标题' * 12,
+                        related=['world'])
+        data = dict(limit=6, days=7, window=48, articles=articles, stories=[
+            current, dict(current, id='pair', rank=2, linked=['china', 'world']),
+            archived, dict(archived, id='missing', rank=2, linked=[])])
+        (self.out / 'stories-data.js').write_text(
+            'window.BriefStories=' + json.dumps(data) + ';', encoding='utf8')
+        with sync_playwright() as pw:
+            browser = launch_browser(pw)
+            try:
+                page = browser.new_page(viewport={'width': 375, 'height': 812}, offline=True)
+                page.goto(uri)
+                expect(page.locator('#ex-nav button').first).to_have_attribute('data-view', 'stories')
+                expect(page.locator('#stories')).to_be_visible()
+                choose = page.locator('#story-choose')
+                marks = choose.locator('option .story-mark')
+                expect(marks).to_have_text(['—', '↔', '↔', '—'])
+                expect(page.locator('#story-key')).to_contain_text('双方报道 2')
+                choose.select_option('past')
+                expect(page.locator('.story-column .story-item')).to_have_count(2)
+                if page.evaluate("CSS.supports('appearance: base-select') && CSS.supports('selector(::picker(select))')"):
+                    expect(choose.locator('selectedcontent .story-mark')).to_have_text('↔')
+                    choose.click()
+                    expect(marks.first).to_be_visible()
+                    right = marks.evaluate_all('items => items.map(item => item.getBoundingClientRect().right)')
+                    self.assertLess(max(right) - min(right), 2)
+                    self.assertLessEqual(max(right), 375)
+                    page.keyboard.press('Escape')
+                page.uncheck('#story-related')
+                expect(choose).to_have_value('past')
+                expect(marks).to_have_text(['—', '↔', '—', '∅'])
+                expect(page.locator('.story-column .story-item')).to_have_count(1)
+                page.click('#langToggle')
+                expect(choose).to_have_value('past')
+                expect(page.locator('#story-key')).to_contain_text('Both sides 1')
+                expect(choose.locator('option:checked')).to_have_attribute('data-coverage', 'single')
+                self.assertFalse(page.evaluate('document.documentElement.scrollWidth > innerWidth'))
+                page.click('#search')
+                expect(page.locator('#ex-archive')).to_be_visible()
+                page.goto(uri + '?story=china-2#stories')
+                expect(choose).to_have_value('pair')
+                expect(page.locator('.story-timeline')).to_be_visible()
+            finally:
+                browser.close()
+
     def test_index_includes_archive_but_excludes_future_and_private_urls(self):
         html = self.write()
         soup = BeautifulSoup(html.read_text('utf8'), 'html.parser')

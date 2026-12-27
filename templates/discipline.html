@@ -13,7 +13,7 @@
       <a href="index.html">{{ m.t('首页', 'Home') }}</a> ›
       <a href="journals.html">{{ m.t('学术期刊', 'Journals') }}</a> ›
       <span>{{ m.t(name, name_en) }}</span>
-      <span class="nav-actions">{{ m.explore_link() }}{{ m.print_btn() }}{{ m.lang_btn() }}</span>
+      {{ m.nav_actions('crumb') }}
     </nav>
     <h1>{{ m.t(name, name_en) }}</h1>
     <p class="meta">

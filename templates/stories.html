@@ -2,13 +2,18 @@
 <div class="story-reader">
   <div class="story-toolbar">
     <label for="story-choose">{{ st.t('选择榜单事件', 'Choose a Top 5 story') }}</label>
-    <select id="story-choose" disabled></select>
+    <select id="story-choose" aria-describedby="story-key" disabled>
+      <button type="button"><selectedcontent></selectedcontent></button>
+    </select>
     <label class="story-check">
       <input type="checkbox" id="story-related" checked>
       {{ st.t('包含标题相似的报道', 'Include related headlines') }}
     </label>
   </div>
-  <p id="story-status" class="meta" role="status">{{ st.t('正在读取本地榜单…', 'Reading saved editions…') }}</p>
+  <div class="story-guide meta">
+    <span id="story-key" aria-live="polite" hidden></span>
+    <span id="story-status" role="status">{{ st.t('正在读取本地榜单…', 'Reading saved editions…') }}</span>
+  </div>
   <div id="story-body" hidden>
     <header class="story-header">
       <p id="story-kicker"></p>

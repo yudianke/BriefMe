@@ -90,22 +90,29 @@
 var e=document.documentElement;e.setAttribute('data-lang','en');e.lang='en';}}catch(e){}</script>
 {% endmacro %}
 
-{# 主导航。抽成宏是因为它出现在每一个页面模板里，散落着改一处漏一处。
-   active 取 'home' | 地区 id；extra 用于地区页额外塞「隐藏琐碎新闻」按钮。 #}
+{# 主导航和面包屑共用操作区，子页面另保留探索入口。 #}
+{% macro nav_actions(active, extra='') %}
+{% if active == 'crumb' %}{{ explore_link() }}{% endif %}
+<span class="nav-actions">
+  {{ extra }}
+  <a class="navlink{% if active == 'status' %} active{% endif %}" href="source-status.html">{{ t('来源状态', 'Source status') }}</a>
+  {{ print_btn() }}{{ lang_btn() }}
+</span>
+{% endmacro %}
+
 {% macro mainnav(active, extra='') %}
 <nav class="mainnav">
   <a class="navlink{% if active == 'home' %} active{% endif %}" href="index.html">{{ t('首页', 'Home') }}</a>
-  {{ explore_link(active) }}
   {% for r in region_nav %}
   <a class="navlink{% if active == r %} active{% endif %}"
      href="{{ region_file(r) }}">{{ t(region_nav[r], region_nav_en[r]) }}</a>
   {% endfor %}
+  {{ explore_link(active) }}
   {# 学术期刊单列一项，不进 region_nav：它不是一个「地区」，也刻意不参与
      Top5 / 分类纪要那条流水线（见 models.DDL 里 papers 表的注释）。 #}
   <a class="navlink{% if active == 'journals' %} active{% endif %}"
      href="journals.html">{{ t('学术期刊', 'Journals') }}</a>
-  <a class="navlink{% if active == 'status' %} active{% endif %}" href="source-status.html">{{ t('来源状态', 'Source status') }}</a>
-  <span class="nav-actions">{{ extra }}{{ print_btn() }}{{ lang_btn() }}</span>
+  {{ nav_actions(active, extra) }}
 </nav>
 {% endmacro %}
 

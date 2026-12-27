@@ -14,7 +14,7 @@
       <a href="index.html">{{ m.t('首页', 'Home') }}</a> ›
       <a href="{{ region_file(region) }}">{{ m.t(label, label_en) }}</a> ›
       <span>{{ m.t('按来源', 'By source') }}</span>
-      <span class="nav-actions">{{ m.explore_link() }}{{ m.trivial_btn() }}{{ m.print_btn() }}{{ m.lang_btn() }}</span>
+      {{ m.nav_actions('crumb', m.trivial_btn()) }}
     </nav>
     <h1>{{ m.t(label + '·按来源', label_en + ' · by source') }}</h1>
     <p class="meta">
